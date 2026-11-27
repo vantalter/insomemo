@@ -112,6 +112,10 @@ impl Engine {
             .map(|(k, v)| (k.clone(), v.used))
             .collect();
         order.sort_by_key(|(_, used)| *used);
+        let excess = order.len().saturating_sub(CAPACITY);
+        for (key, _) in order.drain(..excess) {
+            state.entries.remove(&key);
+        }
         for (i, (key, _)) in order.iter().enumerate() {
             state.entries.get_mut(key).unwrap().used = i as u64 + 1;
         }
@@ -122,7 +126,7 @@ impl Engine {
             active: None,
             current_layout: String::new(),
             paused: false,
-            dirty: false,
+            dirty: excess > 0,
             pending: None,
             unsettled: None,
             windows: BTreeMap::new(),

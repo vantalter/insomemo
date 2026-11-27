@@ -67,7 +67,20 @@ fn desktop_file() -> Option<PathBuf> {
 #[cfg(target_os = "linux")]
 pub fn status() -> Status {
     match desktop_file() {
-        Some(path) if path.exists() => Status::On,
+        Some(path) if path.exists() => match std::fs::read_to_string(&path) {
+            Ok(contents)
+                if contents.lines().any(|line| {
+                    matches!(
+                        line.trim(),
+                        "Hidden=true" | "X-GNOME-Autostart-enabled=false"
+                    )
+                }) =>
+            {
+                Status::Off
+            }
+            Ok(_) => Status::On,
+            Err(_) => Status::Off,
+        },
         Some(_) => Status::Off,
         None => Status::Unsupported,
     }

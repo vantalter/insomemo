@@ -30,6 +30,7 @@ struct App {
     /// Persistent condition (missing permission) shown when no error is active.
     warning: String,
     save_failed: bool,
+    save_error: Option<String>,
     fatal_error: Option<String>,
     login: login::Status,
     update_status: updates::Status,
@@ -75,6 +76,18 @@ fn select_layout(layout: &str) -> bool {
 }
 
 /// Pin/forget menu contents, labelled here so both trays read the same text.
+fn context_token(engine: &Engine) -> Option<String> {
+    engine.active.as_ref().map(|context| {
+        serde_json::to_string(&(
+            &context.app,
+            &context.key,
+            &context.site_key,
+            &engine.current_layout,
+        ))
+        .unwrap()
+    })
+}
+
 fn menu_json(
     engine: &Engine,
     layouts: &[Layout],
@@ -89,6 +102,7 @@ fn menu_json(
             .map_or_else(|| id.to_owned(), |l| l.name.clone())
     };
     let context = engine.active.as_ref();
+    let context_token = context_token(engine);
     let scopes: Vec<_> = engine
         .scopes()
         .into_iter()
@@ -117,6 +131,7 @@ fn menu_json(
         name(&engine.current_layout)
     };
     serde_json::json!({
+        "context_token": context_token.unwrap_or_default(),
         "pin_title": format!("Always Use {current} In"),
         "pins": engine.pin_count(),
         "login": login.id(),
@@ -205,14 +220,16 @@ fn flush() {
             match app.store.save(&app.engine.state) {
                 Ok(()) => {
                     app.engine.dirty = false;
-                    if app.save_failed {
+                    if app.save_failed && app.save_error.as_deref() == Some(app.error.as_str()) {
                         app.error.clear();
                     }
                     app.save_failed = false;
+                    app.save_error = None;
                 }
                 Err(e) => {
                     eprintln!("insomemo: {e}");
-                    app.error = e;
+                    app.error = e.clone();
+                    app.save_error = Some(e);
                     app.save_failed = true;
                 }
             }
@@ -397,11 +414,15 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 None
             }
             "pin" => {
-                save = Scope::parse(first).is_some_and(|scope| engine.toggle_pin(scope));
+                let current = context_token(engine);
+                save = current.as_deref() == Some(second)
+                    && Scope::parse(first).is_some_and(|scope| engine.toggle_pin(scope));
                 None
             }
             "forget" => {
-                save = Scope::parse(first).is_some_and(|scope| engine.forget(scope));
+                let current = context_token(engine);
+                save = current.as_deref() == Some(second)
+                    && Scope::parse(first).is_some_and(|scope| engine.forget(scope));
                 None
             }
             "clear-pins" => {
@@ -416,7 +437,7 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 None
             }
             "login-toggle" => {
-                match login::set(app.login != login::Status::On) {
+                match login::set(matches!(app.login, login::Status::Off)) {
                     Ok(status) => app.login = status,
                     Err(e) => {
                         eprintln!("insomemo: {e}");
@@ -536,6 +557,9 @@ fn run() -> Result<(), String> {
                 return Ok(());
             }
             "--print-default-config" => {
+                if args.next().is_some() {
+                    return Err("--print-default-config takes no additional arguments".into());
+                }
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&Config::default()).unwrap()
@@ -553,7 +577,11 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("Unknown argument {arg}; use --help")),
         }
     }
-    let config = Config::load(&config_path.unwrap_or_else(|| dir.join("config.json")))?;
+    let config = if list {
+        Config::default()
+    } else {
+        Config::load(&config_path.unwrap_or_else(|| dir.join("config.json")))?
+    };
     if check {
         let store = Store::open(&dir)?;
         let state = store.load()?;
@@ -588,6 +616,7 @@ fn run() -> Result<(), String> {
             error: String::new(),
             warning: String::new(),
             save_failed: false,
+            save_error: None,
             fatal_error: None,
             login: login::Status::Unsupported,
             update_status: updates::Status::Idle,

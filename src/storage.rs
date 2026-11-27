@@ -28,7 +28,12 @@ impl Store {
             .open(dir.join("daemon.lock"))
             .map_err(|e| e.to_string())?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err("Another insomemo instance owns this state directory".into());
+            let error = std::io::Error::last_os_error();
+            return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
+                "Another insomemo instance owns this state directory".into()
+            } else {
+                format!("Could not lock state directory: {error}")
+            });
         }
         Ok(Self {
             path: dir.join("state.json"),
@@ -37,11 +42,17 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<State, String> {
-        let file = match File::open(&self.path) {
+        let file = match OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&self.path)
+        {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
             Err(e) => return Err(e.to_string()),
         };
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("{}: {e}", self.path.display()))?;
         let mut contents = String::new();
         file.take(1_048_577)
             .read_to_string(&mut contents)

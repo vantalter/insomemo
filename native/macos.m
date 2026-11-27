@@ -90,7 +90,8 @@ static void updateDebugLog(void) {
     BOOL enabled = [NSUserDefaults.standardUserDefaults boolForKey:DebugLogKey];
     if (!enabled && debugFile) {
         debugLog("log off");
-        fclose(debugFile);
+        if (debugFile)
+            fclose(debugFile);
         debugFile = NULL;
     }
     if (!enabled || debugFile)
@@ -218,10 +219,13 @@ static NSString *pageHost(id value) {
 // about 50 elements from the window.
 static NSString *webAreaHost(AXUIElementRef window) {
     NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)window];
-    for (NSUInteger visited = 0; queue.count && visited < 300; visited++) {
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.5;
+    for (NSUInteger visited = 0; queue.count && visited < 300 &&
+                                 CFAbsoluteTimeGetCurrent() < deadline; visited++) {
         id element = queue.firstObject;
         [queue removeObjectAtIndex:0];
         AXUIElementRef ax = (__bridge AXUIElementRef)element;
+        AXUIElementSetMessagingTimeout(ax, 0.2);
         CFTypeRef role = NULL;
         BOOL webArea = AXUIElementCopyAttributeValue(ax, kAXRoleAttribute, &role) ==
                            kAXErrorSuccess &&
@@ -1001,6 +1005,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
             windowError = AXUIElementCopyAttributeValue(
                 self.observedApp, kAXFocusedWindowAttribute, (CFTypeRef *)&window);
         if (windowError == kAXErrorSuccess && window) {
+            AXUIElementSetMessagingTimeout(window, 0.2);
             if (!self.observedWindow || !CFEqual(window, self.observedWindow)) {
                 if (self.observedWindow) {
                     if (self.observer)
@@ -1106,10 +1111,12 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     emit(@"pause", @"", @"");
 }
 - (void)pin:(NSMenuItem *)sender {
-    emit(@"pin", sender.representedObject, @"");
+    NSArray *action = sender.representedObject;
+    emit(@"pin", action[0], action[1]);
 }
 - (void)forget:(NSMenuItem *)sender {
-    emit(@"forget", sender.representedObject, @"");
+    NSArray *action = sender.representedObject;
+    emit(@"forget", action[0], action[1]);
 }
 - (void)checkUpdates:(id)sender {
     if (self.updaterController)
@@ -1240,13 +1247,13 @@ static void updateScopeMenus(NSString *json) {
                                                               action:@selector(pin:)
                                                        keyEquivalent:@""];
         pin.target = delegate;
-        pin.representedObject = scope[@"id"];
+        pin.representedObject = @[ scope[@"id"], menu[@"context_token"] ?: @"" ];
         pin.state = [scope[@"pinned"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         NSMenuItem *forget = [delegate.forgetItem.submenu addItemWithTitle:scope[@"label"]
                                                                     action:@selector(forget:)
                                                              keyEquivalent:@""];
         forget.target = delegate;
-        forget.representedObject = scope[@"id"];
+        forget.representedObject = @[ scope[@"id"], menu[@"context_token"] ?: @"" ];
         forget.enabled = [scope[@"learned"] boolValue];
     }
     delegate.pinItem.enabled = scopes.count > 0;
@@ -1261,7 +1268,10 @@ static void updateScopeMenus(NSString *json) {
     delegate.updateResultItem.title = updateLabel;
     delegate.updateResultItem.hidden = !updateLabel.length;
     delegate.updateResultItem.enabled = [menu[@"update_available"] boolValue];
-    [delegate.settings refresh:menu];
+    if (delegate.settings.window.isVisible)
+        [delegate.settings refresh:menu];
+    else
+        delegate.settings.menu = menu;
 }
 
 void native_update(const char *context, int paused, const char *error, const char *layouts_json,

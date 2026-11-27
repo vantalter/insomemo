@@ -119,7 +119,7 @@ with tempfile.TemporaryDirectory(prefix="insomemo-tray-") as directory:
                          "marker = Path(" + repr(str(Path(directory, "checked"))) + ")\n"
                          f"version = {newer!r} if marker.exists() else {current!r}\n"
                          "marker.touch()\n"
-                         "print(json.dumps([{'tag_name': version, 'prerelease': True}]))\n")
+                         "print(json.dumps({'tag_name': version, 'prerelease': False}))\n")
     fake_curl.chmod(0o755)
     env = os.environ.copy()
     env["PATH"] = directory + os.pathsep + env["PATH"]
@@ -152,6 +152,14 @@ with tempfile.TemporaryDirectory(prefix="insomemo-tray-") as directory:
             call(owner, "/MenuBar", "com.canonical.dbusmenu", "Event",
                  GLib.Variant("(isvu)", (item, "clicked", GLib.Variant("i", 0), 0)))
 
+        def layout_action_ids():
+            reply = bus.call_sync(owner, "/MenuBar", "com.canonical.dbusmenu", "GetLayout",
+                                  GLib.Variant("(iias)", (3, -1, [])), None,
+                                  Gio.DBusCallFlags.NONE, 3000, None)
+            children = reply.get_child_value(1).get_child_value(2)
+            return [children.get_child_value(i).get_variant().get_child_value(0).get_int32()
+                    for i in range(children.n_children())]
+
         assert "Check for Updates" in menu()
         assert "Automatically Check for Updates" in menu()
         assert "Report a Problem" in menu()
@@ -168,7 +176,10 @@ with tempfile.TemporaryDirectory(prefix="insomemo-tray-") as directory:
         wait_for(lambda: state_file.exists() and
                  json.loads(state_file.read_text()).get("auto_check_updates") is True, process)
 
+        old_layout_ids = layout_action_ids()
+        assert old_layout_ids
         click(2)
+        assert set(old_layout_ids).isdisjoint(layout_action_ids())
         paused = properties()
         assert paused["Title"] == "Insomemo (Paused)"
         assert pixels(paused) != normal, "pause did not change the fallback icon"
