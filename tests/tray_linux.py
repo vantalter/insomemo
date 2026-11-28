@@ -3,6 +3,7 @@
 Run: dbus-run-session -- xvfb-run -a python3 tests/tray_linux.py BINARY
 Requires python3-gi and gir1.2-gdkpixbuf-2.0, only for this test.
 """
+import ctypes
 import json
 import os
 import shlex
@@ -152,13 +153,16 @@ with tempfile.TemporaryDirectory(prefix="insomemo-tray-") as directory:
             call(owner, "/MenuBar", "com.canonical.dbusmenu", "Event",
                  GLib.Variant("(isvu)", (item, "clicked", GLib.Variant("i", 0), 0)))
 
-        def layout_action_ids():
+        def action_items(parent):
             reply = bus.call_sync(owner, "/MenuBar", "com.canonical.dbusmenu", "GetLayout",
-                                  GLib.Variant("(iias)", (3, -1, [])), None,
+                                  GLib.Variant("(iias)", (parent, -1, [])), None,
                                   Gio.DBusCallFlags.NONE, 3000, None)
             children = reply.get_child_value(1).get_child_value(2)
-            return [children.get_child_value(i).get_variant().get_child_value(0).get_int32()
+            return [children.get_child_value(i).get_variant().unpack()
                     for i in range(children.n_children())]
+
+        def layout_action_ids():
+            return [item[0] for item in action_items(3)]
 
         assert "Check for Updates" in menu()
         assert "Automatically Check for Updates" in menu()
@@ -176,6 +180,55 @@ with tempfile.TemporaryDirectory(prefix="insomemo-tray-") as directory:
         wait_for(lambda: state_file.exists() and
                  json.loads(state_file.read_text()).get("auto_check_updates") is True, process)
 
+        # Exercise an actual X11 focus change while holding a menu action from
+        # the previous window. It must not pin the newly focused application.
+        x11 = ctypes.CDLL("libX11.so.6")
+        display_type, window_type = ctypes.c_void_p, ctypes.c_ulong
+        signatures = {
+            "XOpenDisplay": ([ctypes.c_char_p], display_type),
+            "XDefaultRootWindow": ([display_type], window_type),
+            "XCreateSimpleWindow": ([display_type, window_type, ctypes.c_int, ctypes.c_int,
+                                     ctypes.c_uint, ctypes.c_uint, ctypes.c_uint,
+                                     ctypes.c_ulong, ctypes.c_ulong], window_type),
+            "XInternAtom": ([display_type, ctypes.c_char_p, ctypes.c_int], ctypes.c_ulong),
+            "XChangeProperty": ([display_type, window_type, ctypes.c_ulong, ctypes.c_ulong,
+                                 ctypes.c_int, ctypes.c_int, ctypes.c_void_p, ctypes.c_int], ctypes.c_int),
+            "XFlush": ([display_type], ctypes.c_int),
+            "XCloseDisplay": ([display_type], ctypes.c_int),
+        }
+        for name, (arguments, result) in signatures.items():
+            getattr(x11, name).argtypes = arguments
+            getattr(x11, name).restype = result
+        display = x11.XOpenDisplay(None)
+        assert display
+        try:
+            root_window = x11.XDefaultRootWindow(display)
+            def focus_app(name):
+                window = x11.XCreateSimpleWindow(display, root_window, 0, 0, 10, 10, 0, 0, 0)
+                wm_class = name.encode() + b"\0" + name.encode() + b"\0"
+                x11.XChangeProperty(display, window, x11.XInternAtom(display, b"WM_CLASS", 0),
+                                    31, 8, 0, wm_class, len(wm_class))
+                active = window_type(window)
+                x11.XChangeProperty(display, root_window,
+                                    x11.XInternAtom(display, b"_NET_ACTIVE_WINDOW", 0),
+                                    33, 32, 0, ctypes.byref(active), 1)
+                x11.XFlush(display)
+                wait_for(lambda: f"This App ({name})" in menu(), process)
+
+            focus_app("first-test-app")
+            stale = next(item[0] for item in action_items(7)
+                         if "This App" in item[1]["label"])
+            focus_app("second-test-app")
+            click(stale)
+            app_action = next(item for item in action_items(7) if "This App" in item[1]["label"])
+            assert app_action[1]["toggle-state"] == 0, "stale click pinned the new app"
+            click(app_action[0])
+            app_action = next(item for item in action_items(7) if "This App" in item[1]["label"])
+            assert app_action[1]["toggle-state"] == 1, "current click did not pin the app"
+            click(app_action[0])
+        finally:
+            x11.XCloseDisplay(display)
+
         old_layout_ids = layout_action_ids()
         assert old_layout_ids
         click(2)
@@ -189,7 +242,7 @@ with tempfile.TemporaryDirectory(prefix="insomemo-tray-") as directory:
         wait_for(lambda: len(registrations) == 2, process)
         assert registrations[1] == registrations[0]
         assert pixels(properties()) == pixels(paused)
-        print("PASS: tray pixels, manual result feedback, saved automatic preference, pause and host restart")
+        print("PASS: tray pixels, manual result feedback, saved automatic preference, stale context clicks, pause and host restart")
     finally:
         process.terminate()
         process.wait(timeout=5)

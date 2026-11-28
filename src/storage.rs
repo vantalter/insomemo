@@ -75,6 +75,10 @@ impl Store {
     pub fn save(&self, state: &State) -> Result<(), String> {
         let temporary = self.path.with_extension("json.tmp");
         let data = serde_json::to_vec_pretty(state).map_err(|e| e.to_string())?;
+        // Include the trailing newline in the same limit enforced by load().
+        if data.len() >= 1_048_576 {
+            return Err("State exceeds 1 MiB; remove unused pins before saving. Existing state was preserved".into());
+        }
         let result = (|| -> std::io::Result<()> {
             let mut file = OpenOptions::new()
                 .create(true)
@@ -128,6 +132,22 @@ mod tests {
         drop(store);
         fs::remove_dir_all(dir).unwrap();
     }
+    #[test]
+    fn oversized_save_preserves_last_loadable_state() {
+        let dir = directory();
+        let store = Store::open(&dir).unwrap();
+        let mut state = State::default();
+        store.save(&state).unwrap();
+        let original = fs::read(&store.path).unwrap();
+        state.pins.insert("app".into(), "x".repeat(1_048_576));
+        assert!(store.save(&state).unwrap_err().contains("exceeds 1 MiB"));
+        assert_eq!(fs::read(&store.path).unwrap(), original);
+        assert!(store.load().unwrap().pins.is_empty());
+        assert!(!store.path.with_extension("json.tmp").exists());
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn corrupt_state_is_preserved() {
         let dir = directory();

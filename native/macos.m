@@ -103,8 +103,11 @@ static void updateDebugLog(void) {
                                                   error:NULL];
     NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path
                                                                               error:NULL];
-    if ((long long)attributes.fileSize > DebugLogLimit)
-        rename(path.fileSystemRepresentation, debugLogBackupPath().fileSystemRepresentation);
+    if ((long long)attributes.fileSize > DebugLogLimit &&
+        rename(path.fileSystemRepresentation, debugLogBackupPath().fileSystemRepresentation) != 0) {
+        NSLog(@"Insomemo: cannot rotate debug log; logging stopped");
+        return;
+    }
     // Readable only by the user, also when an older version created it.
     int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd >= 0) {
@@ -337,9 +340,6 @@ static NSArray *layoutList(void) {
 @property NSImage *badgeImage;
 @property NSTimer *badgeTimer;
 @property BOOL trusted;
-// Last site read from observedWindow and the title it was read under.
-@property NSString *siteTitle;
-@property NSString *siteHost;
 // Whether the current window was already given time to report its title.
 @property BOOL waitedForTitle;
 // The app of the context last sent to Rust; empty while there is none.
@@ -931,7 +931,6 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
         CFRelease(self.observedWindow);
         self.observedWindow = NULL;
     }
-    self.siteTitle = nil;
     if (self.observedApp) {
         CFRelease(self.observedApp);
         self.observedApp = NULL;
@@ -1014,7 +1013,6 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
                     CFRelease(self.observedWindow);
                 }
                 self.observedWindow = window;
-                self.siteTitle = nil;
                 if (self.observer)
                     AXObserverAddNotification(self.observer, window, kAXTitleChangedNotification,
                                               (__bridge void *)self);
@@ -1032,15 +1030,9 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
             if (ghostty)
                 windowID = [NSString stringWithFormat:@"%d:%lu", self.activeApp.processIdentifier,
                                                        (unsigned long)CFHash(self.observedWindow)];
-            else if ([title isEqualToString:self.siteTitle])
-                // Navigation changes the title, so focus moving within the
-                // same page keeps its site; Safari's lookup walks the AX tree.
-                site = self.siteHost;
-            else {
+            else
+                // Different sites can report the same title; read the current URL.
                 site = windowSite(self.observedWindow, safari);
-                self.siteTitle = title;
-                self.siteHost = site;
-            }
         }
     }
     // A new window or tab often has no title for a moment. Switching for it

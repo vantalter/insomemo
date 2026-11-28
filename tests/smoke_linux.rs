@@ -87,6 +87,43 @@ fn read_state(dir: &Path) -> serde_json::Value {
 }
 
 #[test]
+#[ignore = "needs an X server"]
+fn list_layouts_handles_invalid_config_without_claiming_to_check_it() {
+    let binary = env!("CARGO_BIN_EXE_insomemo");
+    let dir = std::env::temp_dir().join(format!("insomemo-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.json");
+    std::fs::write(&config, "broken").unwrap();
+    let output = command(binary)
+        .arg("--state-dir")
+        .arg(&dir)
+        .arg("--list-layouts")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .unwrap()
+            .is_array()
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("default keyboard"));
+    let explicit = command(binary)
+        .arg("--config")
+        .arg(&config)
+        .arg("--list-layouts")
+        .output()
+        .unwrap();
+    assert!(!explicit.status.success());
+    let mixed = command(binary)
+        .args(["--check", "--list-layouts"])
+        .output()
+        .unwrap();
+    assert!(!mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("cannot be used together"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 #[ignore = "needs an X server and a session bus"]
 fn tray_pause_default_debounce_clear_and_shutdown() {
     let binary = env!("CARGO_BIN_EXE_insomemo");
@@ -163,7 +200,24 @@ fn tray_pause_default_debounce_clear_and_shutdown() {
 
     click("2");
     assert!(menu().contains("Resume Auto-Switching"));
-    click("100");
+    let layout_menu = call(
+        &owner,
+        "/MenuBar",
+        "com.canonical.dbusmenu.GetLayout",
+        &["3", "-1", "[]"],
+    )
+    .unwrap();
+    let first_id = layout_menu
+        .split('<')
+        .find_map(|part| {
+            part.strip_prefix('(')?
+                .split(',')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .expect("layout submenu must contain an action");
+    click(&first_id.to_string());
     let state_path = dir.join("state.json");
     let clicked = Instant::now();
     assert!(

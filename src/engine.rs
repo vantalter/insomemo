@@ -169,7 +169,12 @@ impl Engine {
                 crate::native::title_hash(&format!("window:{window_id}"))
             )
         } else if track && !title.is_empty() {
-            format!("{app}:{}", crate::native::title_hash(&title))
+            let identity = if site.is_empty() {
+                title.clone()
+            } else {
+                serde_json::to_string(&(site, &title)).unwrap()
+            };
+            format!("{app}:{}", crate::native::title_hash(&identity))
         } else {
             app.to_owned()
         };
@@ -179,7 +184,10 @@ impl Engine {
                 crate::native::title_hash(&format!("site:{site}"))
             )
         });
-        let unchanged = self.active.as_ref().is_some_and(|c| c.key == key);
+        let unchanged = self
+            .active
+            .as_ref()
+            .is_some_and(|c| c.key == key && c.site_key == site_key);
         self.active = Some(Context {
             app: app.into(),
             title,
@@ -682,6 +690,47 @@ mod tests {
         let newer = r#"{"version":1,"entries":{},"default_layout":"ua","future_flag":true}"#;
         let state: State = serde_json::from_str(newer).unwrap();
         assert_eq!(state.default_layout.as_deref(), Some("ua"));
+    }
+
+    #[test]
+    fn site_pins_are_rechecked_even_when_the_title_key_is_unchanged() {
+        let mut e = engine();
+        e.config.title_tracking_apps.push("browser".into());
+        e.focus_site("browser", "", "", "first.example");
+        assert!(e.toggle_pin(Scope::Site));
+        e.focus_site("browser", "", "", "second.example");
+        e.layout_changed("ua");
+        assert!(e.toggle_pin(Scope::Site));
+        assert_eq!(
+            e.focus_site("browser", "", "", "first.example"),
+            Some("en".into())
+        );
+        e.selected("en", true);
+        assert_eq!(
+            e.focus_site("browser", "", "", "second.example"),
+            Some("ua".into())
+        );
+    }
+
+    #[test]
+    fn identical_titles_on_different_sites_restore_independent_choices() {
+        let mut e = engine();
+        e.config.title_tracking_apps.push("browser".into());
+        e.focus_site("browser", "Inbox", "", "first.example");
+        e.layout_changed("ua");
+        let first_key = e.active.as_ref().unwrap().key.clone();
+        e.focus_site("browser", "Inbox", "", "second.example");
+        assert_ne!(e.active.as_ref().unwrap().key, first_key);
+        e.layout_changed("de");
+        assert_eq!(
+            e.focus_site("browser", "Inbox", "", "first.example"),
+            Some("ua".into())
+        );
+        e.selected("ua", true);
+        assert_eq!(
+            e.focus_site("browser", "Inbox", "", "second.example"),
+            Some("de".into())
+        );
     }
 
     #[test]

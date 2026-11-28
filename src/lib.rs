@@ -88,6 +88,19 @@ fn context_token(engine: &Engine) -> Option<String> {
     })
 }
 
+fn scope_action(engine: &mut Engine, scope: &str, token: &str, pin: bool) -> bool {
+    if context_token(engine).as_deref() != Some(token) {
+        return false;
+    }
+    Scope::parse(scope).is_some_and(|scope| {
+        if pin {
+            engine.toggle_pin(scope)
+        } else {
+            engine.forget(scope)
+        }
+    })
+}
+
 fn menu_json(
     engine: &Engine,
     layouts: &[Layout],
@@ -414,15 +427,11 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 None
             }
             "pin" => {
-                let current = context_token(engine);
-                save = current.as_deref() == Some(second)
-                    && Scope::parse(first).is_some_and(|scope| engine.toggle_pin(scope));
+                save = scope_action(engine, first, second, true);
                 None
             }
             "forget" => {
-                let current = context_token(engine);
-                save = current.as_deref() == Some(second)
-                    && Scope::parse(first).is_some_and(|scope| engine.forget(scope));
+                save = scope_action(engine, first, second, false);
                 None
             }
             "clear-pins" => {
@@ -577,10 +586,17 @@ fn run() -> Result<(), String> {
             _ => return Err(format!("Unknown argument {arg}; use --help")),
         }
     }
-    let config = if list {
-        Config::default()
-    } else {
-        Config::load(&config_path.unwrap_or_else(|| dir.join("config.json")))?
+    if check && list {
+        return Err("--check and --list-layouts cannot be used together".into());
+    }
+    let explicit_config = config_path.is_some();
+    let config = match Config::load(&config_path.unwrap_or_else(|| dir.join("config.json"))) {
+        Ok(config) => config,
+        Err(error) if list && !explicit_config => {
+            eprintln!("insomemo: {error}; listing layouts using the default keyboard");
+            Config::default()
+        }
+        Err(error) => return Err(error),
     };
     if check {
         let store = Store::open(&dir)?;
@@ -685,6 +701,29 @@ pub extern "C" fn insomemo_main() -> c_int {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_scope_actions_do_not_change_the_new_context() {
+        let mut engine = Engine::new(Config::default(), engine::State::default());
+        engine.layout_changed("en");
+        engine.focus("first", "");
+        let old = context_token(&engine).unwrap();
+        engine.focus("second", "");
+        engine.layout_changed("ua");
+        let entries = engine.state.entries.clone();
+        assert!(!scope_action(&mut engine, "app", &old, true));
+        assert!(!scope_action(&mut engine, "app", &old, false));
+        assert!(engine.state.pins.is_empty());
+        assert_eq!(engine.state.entries, entries);
+        let current = context_token(&engine).unwrap();
+        assert!(scope_action(&mut engine, "app", &current, true));
+        assert_eq!(
+            engine.state.pins.get("second").map(String::as_str),
+            Some("ua")
+        );
+        engine.layout_changed("en");
+        assert!(!scope_action(&mut engine, "app", &current, true));
+    }
 
     #[test]
     fn menu_state_gives_settings_the_version_and_config_folder() {
