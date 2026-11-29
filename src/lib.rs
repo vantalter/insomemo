@@ -407,6 +407,13 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
         let mut save = false;
         let desired = match kind {
             "context" => engine.focus_site(first, second, window_id, site),
+            #[cfg(target_os = "linux")]
+            "context-observed" => {
+                engine.observe_focus(first, second);
+                None
+            }
+            #[cfg(target_os = "linux")]
+            "restore-context" => engine.restore_context(),
             "layout" => {
                 save = engine.layout_changed(first);
                 None
@@ -479,7 +486,7 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                         app.error.clear();
                     }
                     // Only focus-driven restores; menu actions are the user's own switch.
-                    let automatic = kind == "context" || kind == "pause";
+                    let automatic = matches!(kind, "context" | "pause" | "restore-context");
                     if automatic {
                         unsafe { native::native_indicate_switch() }
                     }

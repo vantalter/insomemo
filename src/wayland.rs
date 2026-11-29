@@ -296,10 +296,9 @@ impl Backend {
     }
 
     pub fn snapshot(&mut self) -> Result<Vec<Event>, String> {
-        Ok(vec![
-            reported(self.current_layout()),
-            reported(self.context()),
-        ])
+        let mut events = vec![reported(self.current_layout())];
+        append_context(&mut events, self.context());
+        Ok(events)
     }
 
     pub fn events(&mut self) -> Result<Vec<Event>, String> {
@@ -316,8 +315,9 @@ impl Backend {
                 return Err("Compositor event buffer exceeds 4 MiB".into());
             }
         }
-        let mut focus = false;
-        let mut input = false;
+        // false = focus notification, true = input notification. Retain their
+        // ordering even though we query the compositor's latest state once.
+        let mut changes = Vec::new();
         let mut layouts = false;
         match self.protocol {
             Protocol::Sway => {
@@ -331,9 +331,9 @@ impl Backend {
                     let data: Value = serde_json::from_slice(&self.buffer[14..14 + size])
                         .map_err(|e| e.to_string())?;
                     match kind {
-                        0 | 3 => focus = true,
+                        0 | 3 => changes.push(false),
                         21 => {
-                            input = true;
+                            changes.push(true);
                             layouts |= data["change"] != "xkb_layout";
                         }
                         6 => return Err("Sway is shutting down".into()),
@@ -348,10 +348,10 @@ impl Backend {
                     let kind = line.split_once(">>").map(|(kind, _)| kind).unwrap_or("");
                     match kind {
                         "activewindow" | "activewindowv2" | "windowtitle" | "windowtitlev2"
-                        | "workspace" => focus = true,
-                        "activelayout" => input = true,
+                        | "workspace" => changes.push(false),
+                        "activelayout" => changes.push(true),
                         "configreloaded" => {
-                            input = true;
+                            changes.push(true);
                             layouts = true;
                         }
                         _ => (),
@@ -364,17 +364,61 @@ impl Backend {
         if layouts {
             events.push(("layouts".into(), String::new(), String::new()));
         }
-        // Query current state instead of replaying stale notification payloads.
-        if focus {
-            // A slow command socket is not fatal; only the event stream is.
-            events.push(reported(self.context()));
-        }
-        if input {
-            // Resolve after the focus event has actually restored its layout.
+        let first_focus = changes.iter().position(|input| !input);
+        let last_focus = changes.iter().rposition(|input| !input);
+        let last_input = changes.iter().rposition(|input| *input);
+        if let Some(first_focus) = first_focus {
+            let context = self.context();
+            if let Some(last_input) = last_input {
+                // Read before any restore changes the OS layout. Reading after
+                // restore loses a user's choice or learns it in the wrong app.
+                let current = self.current_layout();
+                match (context, current) {
+                    (Ok(mut context), Ok(layout)) if last_input > last_focus.unwrap() => {
+                        context.0 = "context-observed".into();
+                        events.extend([
+                            context,
+                            layout,
+                            ("restore-context".into(), String::new(), String::new()),
+                        ]);
+                    }
+                    (Ok(context), Ok(layout)) => {
+                        if last_input >= first_focus {
+                            // Several windows crossed this batch. Without a
+                            // historical context snapshot the choice is ambiguous.
+                            events.push(empty_context());
+                        }
+                        events.extend([layout, context]);
+                    }
+                    (context, current) => {
+                        // Do not learn against an old context when either query
+                        // failed; a later successful focus query restores tracking.
+                        events.push(empty_context());
+                        if let Err(error) = context {
+                            events.push(("error".into(), error, String::new()));
+                        }
+                        events.push(reported(current));
+                    }
+                }
+            } else {
+                append_context(&mut events, context);
+            }
+        } else if last_input.is_some() {
             events.push(("refresh-layout".into(), String::new(), String::new()));
         }
         Ok(events)
     }
+}
+
+fn empty_context() -> Event {
+    ("context".into(), String::new(), String::new())
+}
+
+fn append_context(events: &mut Vec<Event>, context: Result<Event, String>) {
+    if context.is_err() {
+        events.push(empty_context());
+    }
+    events.push(reported(context));
 }
 
 /// Turns a failed compositor query into a tray error instead of a fatal one.
@@ -415,6 +459,219 @@ fn hypr_layouts(_: &Value) -> Result<Vec<Layout>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        config::Config,
+        engine::{Engine, Entry, State},
+    };
+    use std::{
+        os::unix::net::UnixListener,
+        sync::atomic::{AtomicUsize, Ordering},
+    };
+
+    fn test_engine() -> Engine {
+        let mut state = State::default();
+        state.entries.insert(
+            "second".into(),
+            Entry {
+                layout: "xkb:German".into(),
+                used: 1,
+            },
+        );
+        let mut engine = Engine::new(Config::default(), state);
+        engine.layout_changed("xkb:English (US)");
+        engine.focus("first", "First");
+        engine
+    }
+
+    fn apply(engine: &mut Engine, events: Vec<Event>) {
+        for (kind, first, second) in events {
+            let desired = match kind.as_str() {
+                "context" => engine.focus(&first, &second),
+                "context-observed" => {
+                    engine.observe_focus(&first, &second);
+                    None
+                }
+                "restore-context" => engine.restore_context(),
+                "layout" => {
+                    engine.layout_changed(&first);
+                    None
+                }
+                "error" => None,
+                other => panic!("unexpected event {other}"),
+            };
+            if let Some(layout) = desired {
+                engine.selected(&layout, true);
+            }
+        }
+        engine.settle();
+    }
+
+    fn packet(kind: u32, payload: &Value) -> Vec<u8> {
+        let payload = payload.to_string();
+        let mut packet = b"i3-ipc".to_vec();
+        packet.extend((payload.len() as u32).to_ne_bytes());
+        packet.extend(kind.to_ne_bytes());
+        packet.extend(payload.as_bytes());
+        packet
+    }
+
+    // A real command socket supplies the final compositor snapshot, while the
+    // subscription carries notifications in the specified order (true = input).
+    fn batch(sway: bool, changes: &[bool], current: &str, context_error: bool) -> Vec<Event> {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "im-review-{}-{}.sock",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = UnixListener::bind(&path).unwrap();
+        let context = if sway {
+            json!({"focused":true,"app_id":"second","name":"Second"})
+        } else {
+            json!({"class":"second","title":"Second"})
+        };
+        let keyboard = if sway {
+            json!([{"type":"keyboard","identifier":"kbd","xkb_active_layout_name":current}])
+        } else {
+            json!({"keyboards":[{"name":"kbd","main":true,"active_keymap":current}]})
+        };
+        let server = std::thread::spawn(move || {
+            for (index, response) in [context, keyboard].into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+                if sway {
+                    let mut header = [0; 14];
+                    stream.read_exact(&mut header).unwrap();
+                    let mut body = vec![0; frame_size(&header).unwrap()];
+                    stream.read_exact(&mut body).unwrap();
+                } else {
+                    let expected = if index == 0 {
+                        "j/activewindow"
+                    } else {
+                        "j/devices"
+                    };
+                    let mut bytes = vec![0; expected.len()];
+                    stream.read_exact(&mut bytes).unwrap();
+                    assert_eq!(bytes, expected.as_bytes());
+                }
+                if index == 0 && context_error {
+                    continue;
+                }
+                let bytes = if sway {
+                    packet(0, &response)
+                } else {
+                    response.to_string().into_bytes()
+                };
+                stream.write_all(&bytes).unwrap();
+            }
+        });
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        reader.set_nonblocking(true).unwrap();
+        let mut backend = Backend {
+            protocol: if sway {
+                Protocol::Sway
+            } else {
+                Protocol::Hyprland
+            },
+            commands: path.clone(),
+            stream: reader,
+            buffer: vec![],
+            keyboard: None,
+        };
+        for input in changes {
+            if sway {
+                let payload = if *input {
+                    json!({"change":"xkb_layout"})
+                } else {
+                    json!({"change":"focus"})
+                };
+                writer
+                    .write_all(&packet(0x8000_0000 | if *input { 21 } else { 3 }, &payload))
+                    .unwrap();
+            } else {
+                writer
+                    .write_all(if *input {
+                        b"activelayout>>kbd,Ukrainian\n"
+                    } else {
+                        b"activewindow>>second,Second\n"
+                    })
+                    .unwrap();
+            }
+        }
+        let events = backend.events().unwrap();
+        server.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        events
+    }
+
+    #[test]
+    fn manual_choice_before_focus_is_learned_before_restoring_the_new_window() {
+        for sway in [true, false] {
+            let mut engine = test_engine();
+            apply(&mut engine, batch(sway, &[true, false], "Ukrainian", false));
+            assert_eq!(engine.state.entries["first"].layout, "xkb:Ukrainian");
+            assert_eq!(engine.state.entries["second"].layout, "xkb:German");
+            assert_eq!(engine.current_layout, "xkb:German");
+        }
+    }
+
+    #[test]
+    fn manual_choice_after_focus_is_learned_without_an_intervening_restore() {
+        for sway in [true, false] {
+            let mut engine = test_engine();
+            apply(&mut engine, batch(sway, &[false, true], "Ukrainian", false));
+            assert!(!engine.state.entries.contains_key("first"));
+            assert_eq!(engine.state.entries["second"].layout, "xkb:Ukrainian");
+            assert_eq!(engine.current_layout, "xkb:Ukrainian");
+        }
+    }
+
+    #[test]
+    fn automatic_acknowledgements_and_ambiguous_batches_do_not_teach_a_choice() {
+        for sway in [true, false] {
+            for changes in [&[true, false][..], &[false, true], &[false, true, false]] {
+                let mut engine = test_engine();
+                apply(&mut engine, batch(sway, changes, "English (US)", false));
+                assert!(!engine.state.entries.contains_key("first"));
+                assert_eq!(engine.state.entries["second"].layout, "xkb:German");
+                assert_eq!(engine.current_layout, "xkb:German");
+            }
+            let mut engine = test_engine();
+            apply(
+                &mut engine,
+                batch(sway, &[false, true, false], "Ukrainian", false),
+            );
+            assert!(!engine.state.entries.contains_key("first"));
+            assert_eq!(engine.state.entries["second"].layout, "xkb:German");
+        }
+    }
+
+    #[test]
+    fn paused_batches_only_synchronize_the_current_layout() {
+        for sway in [true, false] {
+            let mut engine = test_engine();
+            engine.toggle_pause();
+            apply(&mut engine, batch(sway, &[false, true], "Ukrainian", false));
+            assert!(engine.paused);
+            assert_eq!(engine.current_layout, "xkb:Ukrainian");
+            assert!(!engine.state.entries.contains_key("first"));
+            assert_eq!(engine.state.entries["second"].layout, "xkb:German");
+        }
+    }
+
+    #[test]
+    fn failed_focus_query_blocks_learning_in_the_same_batch() {
+        for sway in [true, false] {
+            let mut engine = test_engine();
+            apply(&mut engine, batch(sway, &[false, true], "Ukrainian", true));
+            assert!(engine.active.is_none());
+            assert!(!engine.state.entries.contains_key("first"));
+            assert_eq!(engine.state.entries["second"].layout, "xkb:German");
+        }
+    }
+
     #[test]
     fn focused_window_in_floating_tree() {
         let tree = json!({"nodes": [{"focused":false}], "floating_nodes": [{"nodes": [{"focused":true,"app_id":"terminal"}]}]});
@@ -494,7 +751,14 @@ mod tests {
         };
         writer.write_all(b"activewindow>>kitty,shell\n").unwrap();
         let events = backend.events().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].0, "error");
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0], empty_context());
+        assert_eq!(events[1].0, "error");
+        let mut engine = test_engine();
+        apply(&mut engine, events);
+        assert!(engine.active.is_none());
+        assert!(!engine.layout_changed("xkb:Ukrainian"));
+        engine.settle();
+        assert!(!engine.state.entries.contains_key("first"));
     }
 }

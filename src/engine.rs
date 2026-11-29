@@ -184,19 +184,28 @@ impl Engine {
                 crate::native::title_hash(&format!("site:{site}"))
             )
         });
+        self.activate(Context {
+            app: app.into(),
+            title,
+            key,
+            window_id: window_id.into(),
+            session,
+            site: site.into(),
+            site_key,
+        })
+    }
+
+    fn activate(&mut self, context: Context) -> Option<String> {
+        let app_id = context.app.clone();
+        let app = app_id.as_str();
+        let key = context.key.clone();
+        let site_key = context.site_key.clone();
+        let session = context.session;
         let unchanged = self
             .active
             .as_ref()
             .is_some_and(|c| c.key == key && c.site_key == site_key);
-        self.active = Some(Context {
-            app: app.into(),
-            title,
-            key: key.clone(),
-            window_id: window_id.into(),
-            session,
-            site: site.into(),
-            site_key: site_key.clone(),
-        });
+        self.active = Some(context);
         if unchanged {
             return None;
         }
@@ -209,7 +218,7 @@ impl Engine {
             None
         };
         let pinned = session_pin
-            .or_else(|| self.state.pins.get(&key))
+            .or_else(|| (key != app).then(|| self.state.pins.get(&key)).flatten())
             .or_else(|| self.state.pins.get(site_key.as_ref()?))
             .or_else(|| self.state.pins.get(app))
             .cloned();
@@ -226,12 +235,14 @@ impl Engine {
                 e.used = self.clock;
                 e.layout.clone()
             })
-        } else {
+        } else if key != app {
             self.state.entries.get_mut(&key).map(|e| {
                 self.dirty = true; // Persist recency on the next save or graceful exit.
                 e.used = self.clock;
                 e.layout.clone()
             })
+        } else {
+            None
         };
         let desired = exact
             .or_else(|| {
@@ -355,17 +366,25 @@ impl Engine {
         self.settle();
         self.paused = !self.paused;
         self.pending = None;
-        if !self.paused
-            && let Some(context) = self.active.take()
-        {
-            return self.focus_site(
-                &context.app,
-                &context.title,
-                &context.window_id,
-                &context.site,
-            );
+        if !self.paused {
+            return self.restore_context();
         }
         None
+    }
+
+    /// Observe a compositor snapshot without switching yet: a manual layout
+    /// change in the same batch must be learned before the context is restored.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn observe_focus(&mut self, app: &str, title: &str) {
+        let _ = self.focus_site(app, title, "", "");
+        self.pending = None;
+    }
+
+    pub fn restore_context(&mut self) -> Option<String> {
+        let context = self.active.take()?;
+        // Reuse the normalized identity; cleaning an already-clean title can
+        // strip another unread badge or suffix and select a different context.
+        self.activate(context)
     }
 
     pub fn force_default(&mut self, layout: &str) -> Option<String> {
@@ -690,6 +709,32 @@ mod tests {
         let newer = r#"{"version":1,"entries":{},"default_layout":"ua","future_flag":true}"#;
         let state: State = serde_json::from_str(newer).unwrap();
         assert_eq!(state.default_layout.as_deref(), Some("ua"));
+    }
+
+    #[test]
+    fn empty_titles_keep_site_priority_over_app_pins_and_memory() {
+        let mut e = engine();
+        e.config.title_tracking_apps.push("browser".into());
+        e.focus_site("browser", "Inbox", "", "example.com");
+        e.toggle_pin(Scope::App); // English
+        e.layout_changed("ua");
+        e.toggle_pin(Scope::Site);
+        e.focus("other", "");
+        e.layout_changed("de");
+        assert_eq!(
+            e.focus_site("browser", "", "", "example.com"),
+            Some("ua".into())
+        );
+        e.selected("ua", true);
+        e.clear_pins();
+        // The app fallback and site memory differ even without any pins.
+        e.state.entries.get_mut("browser").unwrap().layout = "en".into();
+        e.focus("other", "");
+        e.selected("de", true);
+        assert_eq!(
+            e.focus_site("browser", "", "", "example.com"),
+            Some("ua".into())
+        );
     }
 
     #[test]
