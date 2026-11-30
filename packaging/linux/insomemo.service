@@ -7,6 +7,9 @@ After=graphical-session.target
 ExecStart=/usr/bin/insomemo
 Restart=on-failure
 RestartSec=3
+# 75 is Insomemo's status for a second copy: another instance already owns the
+# state directory, so restarting would only repeat the failure.
+RestartPreventExitStatus=75
 
 [Install]
 WantedBy=graphical-session.target

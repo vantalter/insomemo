@@ -588,7 +588,7 @@ fn run() -> Result<(), String> {
         match arg.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "insomemo — context-aware keyboard layout memory\n\nUsage: insomemo [--config PATH] [--state-dir DIR]\n       insomemo --check | --list-layouts | --print-default-config\n\n--check                 Validate configuration and state without starting the daemon\n--list-layouts          Print installed layout IDs as JSON\n--print-default-config  Print the optional config.json template\n--state-dir DIR         Override the private configuration/state directory\n--config PATH           Read configuration from a different JSON file\n--version              Print version\n\nmacOS: grant Accessibility access for window/tab tracking.\nLinux: X11, Sway, and Hyprland; requires a StatusNotifier tray host."
+                    "insomemo — context-aware keyboard layout memory\n\nUsage: insomemo [--config PATH] [--state-dir DIR]\n       insomemo --check | --list-layouts | --print-default-config\n\n--check                 Validate configuration and state without starting the daemon\n--list-layouts          Print installed layout IDs as JSON\n--print-default-config  Print the optional config.json template\n--state-dir DIR         Override the private configuration/state directory\n--config PATH           Read configuration from a different JSON file\n--version              Print version\n\nExit status: 0 on success, {EXIT_ALREADY_RUNNING} if another instance owns the state directory, 1 on any other failure.\n\nmacOS: grant Accessibility access for window/tab tracking.\nLinux: X11, Sway, and Hyprland; requires a StatusNotifier tray host."
                 );
                 return Ok(());
             }
@@ -727,6 +727,11 @@ fn alert(error: &str) {
     }
 }
 
+/// The exit status of a copy that finds another one running: sysexits'
+/// EX_TEMPFAIL, "not really an error". The systemd units do not restart a copy
+/// that exits with it.
+const EXIT_ALREADY_RUNNING: i32 = 75;
+
 /// Runs Insomemo and returns the process exit status.
 pub fn launch() -> i32 {
     match run() {
@@ -735,7 +740,11 @@ pub fn launch() -> i32 {
             eprintln!("insomemo: {error}");
             #[cfg(target_os = "macos")]
             alert(&error);
-            1
+            if error == storage::BUSY {
+                EXIT_ALREADY_RUNNING
+            } else {
+                1
+            }
         }
     }
 }

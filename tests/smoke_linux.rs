@@ -147,6 +147,16 @@ fn tray_pause_default_debounce_clear_and_shutdown() {
     );
     let owner = find_tray(&mut daemon);
 
+    // A second copy finds the state directory taken, and says so with a status
+    // of its own, which the systemd units do not restart.
+    let second = command(binary)
+        .arg("--state-dir")
+        .arg(&dir)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(second.code(), Some(75), "a second copy exits with {second}");
+
     let menu = || {
         call(
             &owner,

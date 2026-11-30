@@ -14,6 +14,11 @@ pub struct Store {
     _lock: File,
 }
 
+/// The error for a state directory that another instance has open. `launch`
+/// exits with a status of its own for it, so a service manager does not keep
+/// restarting a copy that can only fail again.
+pub const BUSY: &str = "Another insomemo instance owns this state directory";
+
 /// An open error that names the file. The state files are opened without
 /// following symbolic links, so a link gets an explanation rather than the
 /// system's "Too many levels of symbolic links".
@@ -45,7 +50,7 @@ impl Store {
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
             return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
-                "Another insomemo instance owns this state directory".into()
+                BUSY.into()
             } else {
                 format!("Could not lock state directory: {error}")
             });
@@ -132,7 +137,8 @@ mod tests {
     fn atomic_private_round_trip_and_single_instance() {
         let dir = directory();
         let store = Store::open(&dir).unwrap();
-        assert!(Store::open(&dir).is_err());
+        // The exit status for a second copy depends on this exact error.
+        assert_eq!(Store::open(&dir).err().as_deref(), Some(BUSY));
         let state = State {
             default_layout: Some("ua".into()),
             ..State::default()
