@@ -50,7 +50,7 @@ Pushing a tag by hand still runs the release workflow, for a tag that matches th
 
 A pre-release updates to its final release: the app's bundle version, which Sparkle compares, drops the suffix's separators, so `0.4.0-rc.1` becomes `0.4.0rc1`, which comes before `0.4.0` ([scripts/bundle-version.sh](scripts/bundle-version.sh)). Pre-releases are not offered as updates to anyone, so testers install them from the releases page.
 
-Sparkle's update window lists the titles of the commits since the previous release, or since the previous final release for a final one, without their `fix:` or `feat:` prefix. Release pull requests and titles of other types, such as `docs:` or `ci:`, are left out.
+Sparkle's update window lists the titles of the commits since the previous release, or since the previous final release for a final one, without their `fix:` or `feat:` prefix or pull request number. A title with `!` is listed as a "Breaking change:" whatever its type. Release pull requests and titles of other types, such as `docs:` or `ci:`, are left out.
 
 The macOS app updates itself from `appcast.xml`, a feed the workflow adds to each release. Sparkle installs only updates signed with the project's private EdDSA key. Create the key once with Sparkle's `generate_keys` tool, which Xcode downloads with the package (Xcode → Settings → Locations shows the DerivedData folder):
 
