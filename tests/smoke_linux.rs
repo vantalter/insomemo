@@ -216,6 +216,21 @@ fn tray_pause_default_debounce_clear_and_shutdown() {
         "turning Launch at Login off removes the entry"
     );
 
+    // A middle-click on the icon pauses and resumes, as the README says.
+    let middle_click = || {
+        call(
+            &owner,
+            "/StatusNotifierItem",
+            "org.kde.StatusNotifierItem.SecondaryActivate",
+            &["0", "0"],
+        )
+        .unwrap()
+    };
+    middle_click();
+    assert!(menu().contains("Resume Auto-Switching"));
+    middle_click();
+    assert!(menu().contains("Pause Auto-Switching"));
+
     click("2");
     assert!(menu().contains("Resume Auto-Switching"));
     let layout_menu = call(
