@@ -40,7 +40,7 @@ Native code follows [.clang-format](.clang-format), with a 100-column limit.
 
 ## Releasing
 
-Releases are prepared by [release-please](https://github.com/googleapis/release-please). After each merge to `main`, it keeps a release pull request open, titled like `chore: release 0.4.0`, that sets the next version in `Cargo.toml` and `Cargo.lock` and adds the changes to `CHANGELOG.md`. While Insomemo is below 1.0, `feat:` raises the minor version (0.3.5 to 0.4.0), `fix:` and `perf:` the patch version (0.3.5 to 0.3.6), and a breaking change also the minor version. Titles of other types are left out of the changelog and start no release.
+Releases are prepared by [release-please](https://github.com/googleapis/release-please). After each merge to `main`, it keeps a release pull request open, titled like `chore(main): release 0.4.0`, that sets the next version in `Cargo.toml` and `Cargo.lock` and adds the changes to `CHANGELOG.md`. While Insomemo is below 1.0, `feat:` raises the minor version (0.3.5 to 0.4.0), `fix:` and `perf:` the patch version (0.3.5 to 0.3.6), and a breaking change also the minor version. Titles of other types are left out of the changelog and start no release.
 
 To release, merge the release pull request. release-please then tags the merge and creates a draft release with the changelog, and the release workflow tests and builds every platform, attaches the files and their checksums, puts the install notes above the changelog, and publishes the release. Until then the release stays a draft, so the app's update feed never points at a release without its files. If the build fails, fix the cause and re-run the failed jobs from the Actions tab; the draft waits.
 
