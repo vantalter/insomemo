@@ -97,7 +97,7 @@ Choose **Launch at Login** in **Settings → General** on macOS or in the tray m
 
 ## Configuration
 
-No configuration file is required. Defaults include Ghostty, iTerm2, Terminal, Slack, Discord, Viber, Chrome, Firefox, Safari, and several Linux terminals. Matching is exact and case-sensitive against bundle IDs, WM_CLASS, or app_id. The tray shows a short app name, so look up the exact identifier with `osascript -e 'id of app "Safari"'` on macOS, `xprop WM_CLASS` (the second value) on X11, `swaymsg -t get_tree` (`app_id`) on Sway, or `hyprctl activewindow` (`class`) on Hyprland.
+No configuration file is required. Defaults include Ghostty, iTerm2, Terminal, Slack, Discord, Viber, Chrome, Firefox, and Safari, and on Linux Alacritty, kitty, foot, GNOME Terminal, Konsole, Xfce Terminal, Tilix, Terminology, Chromium, and Brave, each by its X11 class and Wayland app id. Matching is exact and case-sensitive against bundle IDs, WM_CLASS, or app_id. The tray shows a short app name, so look up the exact identifier with `osascript -e 'id of app "Safari"'` on macOS, `xprop WM_CLASS` (the second value) on X11, `swaymsg -t get_tree` (`app_id`) on Sway, or `hyprctl activewindow` (`class`) on Hyprland.
 
 ```sh
 mkdir -p ~/.config/insomemo
@@ -106,7 +106,7 @@ mkdir -p ~/.config/insomemo
 ./target/release/insomemo --check
 ```
 
-See [config/example.json](config/example.json). Restart after editing configuration. Unknown fields and malformed JSON are errors.
+See [config/example.json](config/example.json). Restart after editing configuration. Unknown fields and malformed JSON are errors. A `title_tracking_apps` in your file replaces the default list instead of adding to it, so a file made with `--print-default-config` by an older version keeps its old list until you add the new entries.
 
 | Field | Meaning |
 | --- | --- |

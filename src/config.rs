@@ -33,6 +33,24 @@ impl Default for Config {
                 "Viber",
                 "firefox",
                 "Google-chrome",
+                // More Linux terminals and browsers: the X11 class of each, then
+                // the Wayland app id where it differs.
+                "Gnome-terminal",
+                "org.gnome.Terminal",
+                "konsole",
+                "org.kde.konsole",
+                "Xfce4-terminal",
+                "xfce4-terminal",
+                "Tilix",
+                "com.gexperts.Tilix",
+                "terminology",
+                "foot",
+                "Chromium",
+                "Chromium-browser",
+                "chromium",
+                "google-chrome",
+                "Brave-browser",
+                "brave-browser",
             ]
             .iter()
             .map(|s| (*s).into())
@@ -87,6 +105,22 @@ fn strip_unread_badge(title: &str) -> &str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_tracked_apps_have_no_duplicates() {
+        let apps = Config::default().title_tracking_apps;
+        let mut unique = apps.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), apps.len());
+    }
+
+    #[test]
+    fn the_example_config_matches_the_defaults() {
+        let example: serde_json::Value =
+            serde_json::from_str(include_str!("../config/example.json")).unwrap();
+        assert_eq!(example, serde_json::to_value(Config::default()).unwrap());
+    }
 
     #[test]
     fn unread_badges_do_not_change_the_context() {
