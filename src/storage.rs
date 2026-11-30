@@ -14,10 +14,25 @@ pub struct Store {
     _lock: File,
 }
 
+/// An open error that names the file. The state files are opened without
+/// following symbolic links, so a link gets an explanation rather than the
+/// system's "Too many levels of symbolic links".
+fn open_error(path: &Path, error: &std::io::Error) -> String {
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        format!(
+            "{}: is a symbolic link, but Insomemo keeps this file in the state directory itself; replace the link with the file it points to",
+            path.display()
+        )
+    } else {
+        format!("{}: {error}", path.display())
+    }
+}
+
 impl Store {
     pub fn open(dir: &Path) -> Result<Self, String> {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        let lock_path = dir.join("daemon.lock");
         let lock = OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -25,8 +40,8 @@ impl Store {
             .write(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW)
-            .open(dir.join("daemon.lock"))
-            .map_err(|e| e.to_string())?;
+            .open(&lock_path)
+            .map_err(|e| open_error(&lock_path, &e))?;
         if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
             let error = std::io::Error::last_os_error();
             return Err(if error.kind() == std::io::ErrorKind::WouldBlock {
@@ -49,7 +64,7 @@ impl Store {
         {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
-            Err(e) => return Err(e.to_string()),
+            Err(e) => return Err(open_error(&self.path, &e)),
         };
         file.set_permissions(fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("{}: {e}", self.path.display()))?;
@@ -145,6 +160,37 @@ mod tests {
         assert!(store.load().unwrap().pins.is_empty());
         assert!(!store.path.with_extension("json.tmp").exists());
         drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_state_file_is_refused_with_an_explanation() {
+        let dir = directory();
+        let store = Store::open(&dir).unwrap();
+        let target = dir.join("elsewhere.json");
+        fs::write(&target, r#"{"version":1,"entries":{}}"#).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        std::os::unix::fs::symlink(&target, &store.path).unwrap();
+        let error = store.load().unwrap_err();
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(error.contains("state.json"), "{error}");
+        // The file behind the link is not followed, so its mode is untouched.
+        let mode = fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        drop(store);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_symlinked_lock_file_is_refused_with_an_explanation() {
+        let dir = directory();
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink(dir.join("elsewhere"), dir.join("daemon.lock")).unwrap();
+        let error = Store::open(&dir)
+            .err()
+            .expect("a symlinked lock is refused");
+        assert!(error.contains("symbolic link"), "{error}");
+        assert!(error.contains("daemon.lock"), "{error}");
         fs::remove_dir_all(dir).unwrap();
     }
 
