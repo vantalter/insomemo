@@ -567,6 +567,18 @@ pub unsafe extern "C" fn switcher_context(
     event_with_context("context", &app, &title, &string(window_id), &string(site));
 }
 
+/// Prints a line to standard output. A reader that has gone, as when the next
+/// command of a pipeline fails to start, ends the output quietly, as it does
+/// for other commands; `println!` would panic. Any other failure, such as a
+/// full disk behind a redirect, is still an error.
+fn out(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    match writeln!(std::io::stdout(), "{text}") {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|e| format!("Cannot write to standard output: {e}")),
+    }
+}
+
 fn run() -> Result<(), String> {
     let config_root = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -587,23 +599,20 @@ fn run() -> Result<(), String> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
-                println!(
+                out(&format!(
                     "insomemo — context-aware keyboard layout memory\n\nUsage: insomemo [--config PATH] [--state-dir DIR]\n       insomemo --check | --list-layouts | --print-default-config\n\n--check                 Validate configuration and state without starting the daemon\n--list-layouts          Print installed layout IDs as JSON\n--print-default-config  Print the optional config.json template\n--state-dir DIR         Override the private configuration/state directory\n--config PATH           Read configuration from a different JSON file\n--version              Print version\n\nExit status: 0 on success, {EXIT_ALREADY_RUNNING} if another instance owns the state directory, 1 on any other failure.\n\nmacOS: grant Accessibility access for window/tab tracking.\nLinux: X11, Sway, and Hyprland; requires a StatusNotifier tray host."
-                );
+                ))?;
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("insomemo {}", env!("CARGO_PKG_VERSION"));
+                out(&format!("insomemo {}", env!("CARGO_PKG_VERSION")))?;
                 return Ok(());
             }
             "--print-default-config" => {
                 if args.next().is_some() {
                     return Err("--print-default-config takes no additional arguments".into());
                 }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&Config::default()).unwrap()
-                );
+                out(&serde_json::to_string_pretty(&Config::default()).unwrap())?;
                 return Ok(());
             }
             "--config" => {
@@ -647,11 +656,11 @@ fn run() -> Result<(), String> {
     if check {
         let store = Store::open(&dir)?;
         let state = store.load()?;
-        println!(
+        out(&format!(
             "Configuration valid; {} saved contexts; state: {}",
             state.entries.len(),
             store.path.display()
-        );
+        ))?;
         return Ok(());
     }
     #[allow(unused_mut)]
@@ -662,10 +671,7 @@ fn run() -> Result<(), String> {
         WAYLAND.with(|w| *w.borrow_mut() = Some(backend));
     }
     if list {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&installed_layouts()?).unwrap()
-        );
+        out(&serde_json::to_string_pretty(&installed_layouts()?).unwrap())?;
         return Ok(());
     }
     let store = Store::open(&dir)?;
