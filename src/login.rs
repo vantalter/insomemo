@@ -94,12 +94,28 @@ pub fn set(enabled: bool, args: &[String]) -> Result<Status, String> {
     let path = desktop_file().ok_or("HOME or XDG_CONFIG_HOME must be set")?;
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     if enabled {
-        write_entry(&path, &executable, args)
+        enable(&path, &executable, args)?;
     } else {
-        remove_entry(&path)
+        remove_entry(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
-    .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(status())
+}
+
+/// Writes the autostart entry, unless a word of its command line cannot be kept.
+fn enable(path: &Path, executable: &Path, args: &[String]) -> Result<(), String> {
+    let words =
+        std::iter::once(executable.to_string_lossy().into_owned()).chain(args.iter().cloned());
+    for word in words {
+        // A line break would end the Exec line and start another key, and
+        // launchers differ on other control characters, so such a path is
+        // refused up front rather than left as an entry that cannot start.
+        if word.chars().any(char::is_control) {
+            return Err(format!(
+                "Launch at Login cannot keep a path with a control character, such as a line break: {word:?}"
+            ));
+        }
+    }
+    write_entry(path, executable, args).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 fn write_entry(path: &Path, executable: &Path, args: &[String]) -> std::io::Result<()> {
@@ -186,6 +202,46 @@ mod tests {
     fn without_options_the_exec_line_is_just_the_executable() {
         let text = entry(Path::new("/usr/bin/insomemo"), &[]);
         assert!(text.contains("Exec=\"/usr/bin/insomemo\"\n"), "{text}");
+    }
+
+    #[test]
+    fn a_path_with_a_control_character_is_refused_before_anything_is_written() {
+        let dir =
+            std::env::temp_dir().join(format!("insomemo-login-refuse-{}", std::process::id()));
+        let path = dir.join("autostart").join("insomemo.desktop");
+        let exe = Path::new("/usr/bin/insomemo");
+        for args in [
+            vec!["--state-dir".to_owned(), "/tmp/a\nName=Injected".to_owned()],
+            vec!["--config".to_owned(), "/tmp/a\rb".to_owned()],
+            vec!["--config".to_owned(), "/tmp/a\tb".to_owned()],
+        ] {
+            let error = enable(&path, exe, &args).unwrap_err();
+            assert!(error.contains("control character"), "{error}");
+        }
+        // The executable's own path is checked too.
+        let error = enable(&path, Path::new("/tmp/in\nso"), &[]).unwrap_err();
+        assert!(error.contains("control character"), "{error}");
+        assert!(!dir.exists(), "a refused entry must not create anything");
+    }
+
+    #[test]
+    fn unusual_but_plain_paths_are_kept() {
+        let dir = std::env::temp_dir().join(format!("insomemo-login-plain-{}", std::process::id()));
+        let path = dir.join("autostart").join("insomemo.desktop");
+        let args = [
+            "--state-dir".to_owned(),
+            "/home/ünï cödé/日本語 dir/100%/$x".to_owned(),
+        ];
+        enable(&path, Path::new("/usr/bin/insomemo"), &args).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text.lines()
+                .filter(|line| line.starts_with("Exec="))
+                .count(),
+            1
+        );
+        assert!(text.contains("日本語 dir"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
