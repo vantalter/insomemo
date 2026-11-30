@@ -223,8 +223,8 @@ static NSString *pageHost(id value) {
 static NSString *webAreaHost(AXUIElementRef window) {
     NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)window];
     CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.5;
-    for (NSUInteger visited = 0; queue.count && visited < 300 &&
-                                 CFAbsoluteTimeGetCurrent() < deadline; visited++) {
+    NSUInteger visited = 0;
+    for (; queue.count && visited < 300 && CFAbsoluteTimeGetCurrent() < deadline; visited++) {
         id element = queue.firstObject;
         [queue removeObjectAtIndex:0];
         AXUIElementRef ax = (__bridge AXUIElementRef)element;
@@ -247,6 +247,10 @@ static NSString *webAreaHost(AXUIElementRef window) {
             children)
             [queue addObjectsFromArray:CFBridgingRelease(children)];
     }
+    // A limit ended the walk before the elements ran out, so this page has no
+    // site and its context falls back to the title alone.
+    if (queue.count)
+        debugLog("site lookup stopped early after %lu elements", (unsigned long)visited);
     return nil;
 }
 
@@ -356,6 +360,9 @@ static CFAbsoluteTime selectedAt;
 static const CFTimeInterval SelectionSettleTime = 0.15;
 /* How long a window may take to report its title; most need under 0.3 s. */
 static const CFTimeInterval TitleWaitTime = 0.3;
+/* A site lookup runs on the main thread, so one slower than this is noted in the
+ * debug log. */
+static const CFTimeInterval SlowSiteLookup = 0.1;
 /* macOS's own password and Touch ID dialog, lock screen, and screen saver. They
  * are not places the user types in their own layout: macOS switches to a Latin
  * layout for a password and back afterwards, so while one is in front there is
@@ -1030,9 +1037,15 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
             if (ghostty)
                 windowID = [NSString stringWithFormat:@"%d:%lu", self.activeApp.processIdentifier,
                                                        (unsigned long)CFHash(self.observedWindow)];
-            else
+            else {
                 // Different sites can report the same title; read the current URL.
+                CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
                 site = windowSite(self.observedWindow, safari);
+                CFTimeInterval took = CFAbsoluteTimeGetCurrent() - started;
+                if (took >= SlowSiteLookup)
+                    debugLog("site lookup in %s took %d ms", identifier.UTF8String,
+                             (int)(took * 1000));
+            }
         }
     }
     // A new window or tab often has no title for a moment. Switching for it
