@@ -33,6 +33,9 @@ struct App {
     save_error: Option<String>,
     fatal_error: Option<String>,
     login: login::Status,
+    /// The `--config` and `--state-dir` options this run was given, which Launch
+    /// at Login keeps so the next login uses the same settings and memory.
+    startup_args: Vec<String>,
     update_status: updates::Status,
     manual_update_check: bool,
 }
@@ -453,7 +456,7 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 None
             }
             "login-toggle" => {
-                match login::set(matches!(app.login, login::Status::Off)) {
+                match login::set(matches!(app.login, login::Status::Off), &app.startup_args) {
                     Ok(status) => app.login = status,
                     Err(e) => {
                         eprintln!("insomemo: {e}");
@@ -557,6 +560,7 @@ fn run() -> Result<(), String> {
         dir = legacy_dir;
     }
     let mut config_path = None;
+    let mut state_dir_arg = None;
     let mut check = false;
     let mut list = false;
     let mut args = std::env::args().skip(1);
@@ -587,7 +591,11 @@ fn run() -> Result<(), String> {
                     args.next().ok_or("--config requires a path")?,
                 ))
             }
-            "--state-dir" => dir = PathBuf::from(args.next().ok_or("--state-dir requires a path")?),
+            "--state-dir" => {
+                let path = PathBuf::from(args.next().ok_or("--state-dir requires a path")?);
+                dir = path.clone();
+                state_dir_arg = Some(path);
+            }
             "--check" => check = true,
             "--list-layouts" => list = true,
             _ => return Err(format!("Unknown argument {arg}; use --help")),
@@ -595,6 +603,17 @@ fn run() -> Result<(), String> {
     }
     if check && list {
         return Err("--check and --list-layouts cannot be used together".into());
+    }
+    // Only options given explicitly: without them, a login finds the same
+    // default directory, and its legacy name, as this run did.
+    let mut startup_args = Vec::new();
+    for (option, path) in [("--config", &config_path), ("--state-dir", &state_dir_arg)] {
+        if let Some(path) = path {
+            // The login entry starts from another directory.
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            startup_args.push(option.to_owned());
+            startup_args.push(path.to_string_lossy().into_owned());
+        }
     }
     let explicit_config = config_path.is_some();
     let config = match Config::load(&config_path.unwrap_or_else(|| dir.join("config.json"))) {
@@ -642,6 +661,7 @@ fn run() -> Result<(), String> {
             save_error: None,
             fatal_error: None,
             login: login::Status::Unsupported,
+            startup_args,
             update_status: updates::Status::Idle,
             manual_update_check: false,
         })

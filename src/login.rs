@@ -43,9 +43,10 @@ pub fn status() -> Status {
 }
 
 /// Turns launch at login on or off. Asking for it while approval is pending
-/// opens System Settings on macOS.
+/// opens System Settings on macOS, where the login item starts the app bundle
+/// without options, so `_args` does not apply.
 #[cfg(target_os = "macos")]
-pub fn set(enabled: bool) -> Result<Status, String> {
+pub fn set(enabled: bool, _args: &[String]) -> Result<Status, String> {
     let status = native(enabled as i32);
     match (enabled, status) {
         (true, Status::Off) => Err("macOS did not add Insomemo to Login Items".into()),
@@ -86,12 +87,14 @@ pub fn status() -> Status {
     }
 }
 
+/// Turns launch at login on or off. The entry starts this executable with
+/// `args`, so a login uses the same `--config` and `--state-dir` as this run.
 #[cfg(target_os = "linux")]
-pub fn set(enabled: bool) -> Result<Status, String> {
+pub fn set(enabled: bool, args: &[String]) -> Result<Status, String> {
     let path = desktop_file().ok_or("HOME or XDG_CONFIG_HOME must be set")?;
     let executable = std::env::current_exe().map_err(|e| e.to_string())?;
     if enabled {
-        write_entry(&path, &executable)
+        write_entry(&path, &executable, args)
     } else {
         remove_entry(&path)
     }
@@ -99,9 +102,9 @@ pub fn set(enabled: bool) -> Result<Status, String> {
     Ok(status())
 }
 
-fn write_entry(path: &Path, executable: &Path) -> std::io::Result<()> {
+fn write_entry(path: &Path, executable: &Path, args: &[String]) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(path, entry(executable))
+    std::fs::write(path, entry(executable, args))
 }
 
 fn remove_entry(path: &Path) -> std::io::Result<()> {
@@ -111,11 +114,11 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// A desktop entry that starts this executable, quoted per the Desktop Entry
-/// specification so paths with spaces or reserved characters survive.
-fn entry(executable: &Path) -> String {
+/// One word of the `Exec` line, quoted per the Desktop Entry specification so
+/// paths with spaces or reserved characters survive.
+fn quote(word: &str) -> String {
     let mut quoted = String::from('"');
-    for c in executable.to_string_lossy().chars() {
+    for c in word.chars() {
         if c == '%' {
             quoted.push('%'); // Escape desktop-entry field codes, even inside quotes.
         }
@@ -125,8 +128,17 @@ fn entry(executable: &Path) -> String {
         quoted.push(c);
     }
     quoted.push('"');
+    quoted
+}
+
+/// A desktop entry that starts this executable with `args`.
+fn entry(executable: &Path, args: &[String]) -> String {
+    let words = std::iter::once(executable.to_string_lossy().into_owned())
+        .chain(args.iter().cloned())
+        .map(|word| quote(&word))
+        .collect::<Vec<_>>();
     // Desktop files escape backslashes once more at the string level.
-    let exec = quoted.replace('\\', "\\\\");
+    let exec = words.join(" ").replace('\\', "\\\\");
     format!(
         "[Desktop Entry]\nType=Application\nName=Insomemo\nComment=Remember keyboard layouts for apps and window titles\nExec={exec}\nIcon=input-keyboard\nTerminal=false\nX-GNOME-Autostart-enabled=true\n"
     )
@@ -138,7 +150,7 @@ mod tests {
 
     #[test]
     fn exec_line_quotes_reserved_characters() {
-        let text = entry(Path::new("/home/a b/$bin/in\"so"));
+        let text = entry(Path::new("/home/a b/$bin/in\"so"), &[]);
         assert!(
             text.contains("Exec=\"/home/a b/\\\\$bin/in\\\\\"so\"\n"),
             "{text}"
@@ -148,15 +160,39 @@ mod tests {
 
     #[test]
     fn exec_line_escapes_percent_field_codes() {
-        let text = entry(Path::new("/home/user/100%/insomemo%f"));
+        let text = entry(Path::new("/home/user/100%/insomemo%f"), &[]);
         assert!(text.contains("Exec=\"/home/user/100%%/insomemo%%f\"\n"));
+    }
+
+    #[test]
+    fn exec_line_keeps_the_options_a_run_was_given() {
+        let args = [
+            "--config".to_owned(),
+            "/home/a b/config.json".to_owned(),
+            "--state-dir".to_owned(),
+            "/data/100%/state".to_owned(),
+        ];
+        let text = entry(Path::new("/usr/bin/insomemo"), &args);
+        assert!(
+            text.contains(
+                "Exec=\"/usr/bin/insomemo\" \"--config\" \"/home/a b/config.json\" \
+                 \"--state-dir\" \"/data/100%%/state\"\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn without_options_the_exec_line_is_just_the_executable() {
+        let text = entry(Path::new("/usr/bin/insomemo"), &[]);
+        assert!(text.contains("Exec=\"/usr/bin/insomemo\"\n"), "{text}");
     }
 
     #[test]
     fn entry_round_trip() {
         let dir = std::env::temp_dir().join(format!("insomemo-login-{}", std::process::id()));
         let path = dir.join("autostart").join("insomemo.desktop");
-        write_entry(&path, Path::new("/usr/bin/insomemo")).unwrap();
+        write_entry(&path, Path::new("/usr/bin/insomemo"), &[]).unwrap();
         assert!(
             std::fs::read_to_string(&path)
                 .unwrap()

@@ -135,8 +135,11 @@ fn tray_pause_default_debounce_clear_and_shutdown() {
     );
     let dir = std::env::temp_dir().join(format!("insomemo-linux-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Launch at Login writes under XDG_CONFIG_HOME, kept away from the real one.
+    let config_home = dir.join("xdg-config");
     let mut daemon = Daemon(
         command(binary)
+            .env("XDG_CONFIG_HOME", &config_home)
             .arg("--state-dir")
             .arg(&dir)
             .spawn()
@@ -197,6 +200,21 @@ fn tray_pause_default_debounce_clear_and_shutdown() {
     ] {
         assert!(icons.join(format!("{name}.svg")).exists(), "{name}");
     }
+
+    // Launch at Login starts Insomemo with the options this run was given, so a
+    // login finds the same state directory.
+    let autostart = config_home.join("autostart").join("insomemo.desktop");
+    click("11");
+    let entry = std::fs::read_to_string(&autostart).expect("Launch at Login wrote no entry");
+    assert!(
+        entry.contains(&format!("\"--state-dir\" \"{}\"", dir.display())),
+        "the entry lost --state-dir: {entry}"
+    );
+    click("11");
+    assert!(
+        !autostart.exists(),
+        "turning Launch at Login off removes the entry"
+    );
 
     click("2");
     assert!(menu().contains("Resume Auto-Switching"));
