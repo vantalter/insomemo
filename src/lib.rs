@@ -413,7 +413,7 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 None
             }
             #[cfg(target_os = "linux")]
-            "restore-context" => engine.restore_context(),
+            "restore-context" => engine.restore_observed(),
             "layout" => {
                 save = engine.layout_changed(first);
                 None

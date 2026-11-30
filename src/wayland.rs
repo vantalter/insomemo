@@ -491,7 +491,7 @@ mod tests {
                     engine.observe_focus(&first, &second);
                     None
                 }
-                "restore-context" => engine.restore_context(),
+                "restore-context" => engine.restore_observed(),
                 "layout" => {
                     engine.layout_changed(&first);
                     None

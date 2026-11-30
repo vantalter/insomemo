@@ -96,6 +96,9 @@ pub struct Engine {
     pending: Option<String>,
     /// The latest manual change, learned once it settles; see `settle`.
     unsettled: Option<Choice>,
+    /// `observe_focus` saw the context change, and its layout is not applied yet.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    restore_due: bool,
     /// Session-only contexts keyed by window identity; bounded like `state.entries`.
     windows: BTreeMap<String, Entry>,
     /// Pins on session-only contexts, which cannot be persisted either.
@@ -129,6 +132,7 @@ impl Engine {
             dirty: excess > 0,
             pending: None,
             unsettled: None,
+            restore_due: false,
             windows: BTreeMap::new(),
             window_pins: BTreeMap::new(),
             clock,
@@ -376,8 +380,31 @@ impl Engine {
     /// change in the same batch must be learned before the context is restored.
     #[cfg(any(target_os = "linux", test))]
     pub fn observe_focus(&mut self, app: &str, title: &str) {
+        let identity = |engine: &Self| {
+            engine
+                .active
+                .as_ref()
+                .map(|c| (c.key.clone(), c.site_key.clone()))
+        };
+        let before = identity(self);
         let _ = self.focus_site(app, title, "", "");
         self.pending = None;
+        let after = identity(self);
+        self.restore_due = after.is_some() && after != before;
+    }
+
+    /// Applies the layout of a context `observe_focus` saw change, unless the
+    /// user chose a layout since: a choice made after the focus change wins,
+    /// even over a pin, as it does where focus and layout arrive separately.
+    /// Nothing is applied when the context did not change, so a title change
+    /// does not undo a layout chosen in the same batch.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn restore_observed(&mut self) -> Option<String> {
+        let due = std::mem::take(&mut self.restore_due);
+        if !due || self.unsettled.is_some() {
+            return None;
+        }
+        self.restore_context()
     }
 
     pub fn restore_context(&mut self) -> Option<String> {
@@ -630,6 +657,74 @@ mod tests {
         assert!(!e.layout_changed("ua"));
         assert_eq!(e.focus("terminal", "one"), None);
         assert!(e.state.entries.values().all(|entry| entry.layout == "ua"));
+    }
+
+    #[test]
+    fn a_manual_choice_in_a_pinned_app_is_not_undone_by_a_title_event() {
+        // wayland.rs orders a batch with a title event and a layout change as
+        // context-observed, layout, restore-context.
+        let mut e = engine();
+        e.focus("app", "");
+        e.layout_changed("de");
+        assert!(e.toggle_pin(Scope::App));
+        e.observe_focus("app", "");
+        assert!(e.layout_changed("ua"));
+        assert_eq!(e.restore_observed(), None);
+        assert_eq!(e.current_layout, "ua");
+        // The choice is still learned, so removing the pin restores it.
+        e.settle();
+        assert_eq!(e.state.entries["app"].layout, "ua");
+    }
+
+    #[test]
+    fn a_manual_choice_after_focusing_a_pinned_app_wins_over_the_pin() {
+        let mut e = engine();
+        e.focus("b", "");
+        e.layout_changed("de");
+        assert!(e.toggle_pin(Scope::App));
+        e.focus("a", "");
+        e.observe_focus("b", "");
+        assert!(e.layout_changed("ua"));
+        assert_eq!(e.restore_observed(), None);
+        assert_eq!(e.current_layout, "ua");
+    }
+
+    #[test]
+    fn a_focus_change_without_a_layout_choice_is_restored() {
+        let mut e = engine();
+        e.focus("b", "");
+        e.layout_changed("de");
+        e.focus("a", "");
+        e.selected("en", true);
+        e.observe_focus("b", "");
+        assert_eq!(e.restore_observed(), Some("de".into()));
+        // Applied once: a second restore finds nothing due.
+        e.selected("de", true);
+        assert_eq!(e.restore_observed(), None);
+    }
+
+    #[test]
+    fn a_title_event_alone_does_not_reapply_a_pin() {
+        let mut e = engine();
+        e.focus("app", "");
+        e.layout_changed("de");
+        assert!(e.toggle_pin(Scope::App));
+        // The user later chose Ukrainian in the pinned app, and it settled.
+        assert!(e.layout_changed("ua"));
+        e.settle();
+        e.observe_focus("app", "");
+        assert_eq!(e.restore_observed(), None);
+        assert_eq!(e.current_layout, "ua");
+    }
+
+    #[test]
+    fn resuming_from_pause_still_applies_the_context() {
+        let mut e = engine();
+        e.focus("app", "");
+        e.layout_changed("de");
+        e.toggle_pause();
+        e.selected("en", true);
+        assert_eq!(e.toggle_pause(), Some("de".into()));
     }
 
     #[test]
