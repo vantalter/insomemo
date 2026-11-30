@@ -37,6 +37,9 @@ struct App {
     /// at Login keeps so the next login uses the same settings and memory.
     startup_args: Vec<String>,
     update_status: updates::Status,
+    /// A manual check's result that no notification could show, kept on the
+    /// menu's update line until the next check or the native side clears it.
+    update_notice: String,
     manual_update_check: bool,
 }
 
@@ -109,6 +112,7 @@ fn menu_json(
     layouts: &[Layout],
     login: login::Status,
     update: &updates::Status,
+    update_notice: &str,
     config_dir: &std::path::Path,
 ) -> String {
     let name = |id: &str| {
@@ -152,7 +156,10 @@ fn menu_json(
         "pins": engine.pin_count(),
         "login": login.id(),
         "auto_updates": engine.state.auto_check_updates,
-        "update_label": update.detail(),
+        "update_label": match update.detail() {
+            label if label.is_empty() => update_notice.to_owned(),
+            label => label,
+        },
         "update_available": update.can_open(),
         "update_checking": matches!(update, updates::Status::Checking),
         "version": env!("CARGO_PKG_VERSION"),
@@ -205,6 +212,7 @@ fn update_tray() {
             &app.layouts,
             app.login,
             &app.update_status,
+            &app.update_notice,
             config_dir,
         );
         let message = if app.error.is_empty() {
@@ -263,6 +271,7 @@ fn start_update_check(manual: bool) {
             return false;
         }
         app.update_status = updates::Status::Checking;
+        app.update_notice.clear();
         app.manual_update_check = manual;
         true
     });
@@ -308,6 +317,17 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
         if let Some(message) = message {
             unsafe { native::native_show_update_result(cstring(&message).as_ptr()) };
         }
+        return;
+    }
+    if kind == "update-notice" {
+        // The notification service did not show a result; first is the text to
+        // keep in the menu, or empty to remove it.
+        APP.with(|slot| {
+            if let Some(app) = slot.borrow_mut().as_mut() {
+                app.update_notice = first.to_owned();
+            }
+        });
+        update_tray();
         return;
     }
     if kind == "check-updates" || kind == "check-updates-manual" {
@@ -663,6 +683,7 @@ fn run() -> Result<(), String> {
             login: login::Status::Unsupported,
             startup_args,
             update_status: updates::Status::Idle,
+            update_notice: String::new(),
             manual_update_check: false,
         })
     });
@@ -760,6 +781,7 @@ mod tests {
             &[],
             login::Status::Off,
             &updates::Status::Idle,
+            "",
             std::path::Path::new("/home/user/.config/insomemo"),
         );
         let menu: serde_json::Value = serde_json::from_str(&menu).unwrap();
@@ -768,6 +790,38 @@ mod tests {
         assert_eq!(menu["login"], "off");
         assert_eq!(menu["auto_updates"], false);
         assert_eq!(menu["update_checking"], false);
+    }
+
+    #[test]
+    fn an_undelivered_result_fills_only_an_empty_update_line() {
+        let engine = Engine::new(Config::default(), engine::State::default());
+        let label = |update: &updates::Status, notice: &str| {
+            let menu = menu_json(
+                &engine,
+                &[],
+                login::Status::Off,
+                update,
+                notice,
+                std::path::Path::new("/c"),
+            );
+            let menu: serde_json::Value = serde_json::from_str(&menu).unwrap();
+            menu["update_label"].as_str().unwrap().to_owned()
+        };
+        // "Up to date" has no label of its own, so the notice shows.
+        assert_eq!(
+            label(&updates::Status::Current, "Insomemo is up to date."),
+            "Insomemo is up to date."
+        );
+        assert_eq!(label(&updates::Status::Current, ""), "");
+        // Results with a label keep it.
+        assert_eq!(
+            label(&updates::Status::Available("v1.0.0".into()), "stale"),
+            "Version v1.0.0 available — Open Releases…"
+        );
+        assert_eq!(
+            label(&updates::Status::Checking, "stale"),
+            "Checking for updates…"
+        );
     }
 
     #[test]

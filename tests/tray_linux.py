@@ -175,6 +175,19 @@ with tempfile.TemporaryDirectory(prefix="insomemo-tray-") as directory:
         click(12)
         wait_for(lambda: f"Version {newer} available" in menu(), process)
         wait_for(lambda: any(f"Version {newer} is available" in n for n in notifications), process)
+        # Without a notification service, as on a bare Sway session, an "up to
+        # date" result has no other place to show, so the menu keeps it.
+        assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                    "ReleaseName", GLib.Variant("(s)", ("org.freedesktop.Notifications",))) == (1,)
+        notifications.clear()
+        Path(directory, "checked").unlink()  # the next fake check reports no newer version
+        click(12)
+        wait_for(lambda: "Insomemo is up to date." in menu(), process)
+        assert not notifications
+        click(12)  # a new check removes the old result
+        wait_for(lambda: "Insomemo is up to date." not in menu(), process)
+        assert call("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                    "RequestName", GLib.Variant("(su)", ("org.freedesktop.Notifications", 0))) == (1,)
         click(13)
         state_file = Path(directory, "state/state.json")
         wait_for(lambda: state_file.exists() and

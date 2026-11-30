@@ -76,7 +76,7 @@ To place Insomemo beside the macOS input-source icon, hold **Command** and drag 
 Update checks run when you ask or, if you turn them on, automatically. Automatic checks are off by default; the choice is saved in `state.json`.
 
 - **macOS app:** updates use [Sparkle](https://sparkle-project.org). A new version opens a window with its release notes and a button to download it; Insomemo then installs it and relaunches. Turn on automatic checks, choose how often (daily, weekly, or monthly), see when it last checked, and check right away with **Check Now…** in **Settings → Updates**. Updates are verified against the project's signing key before they are installed.
-- **Linux:** the tray menu has **Check for Updates…** and **Automatically Check for Updates**, which checks once a day. A macOS build run with `cargo`, which has no Sparkle, uses the same check from **Settings → Updates**. A newer version appears in the menu with a link to the releases page, and a manual check reports its result in a desktop notification or alert. These checks do not install anything.
+- **Linux:** the tray menu has **Check for Updates…** and **Automatically Check for Updates**, which checks once a day. A macOS build run with `cargo`, which has no Sparkle, uses the same check from **Settings → Updates**. A newer version appears in the menu with a link to the releases page, and a manual check reports its result in a desktop notification or alert; on a Linux session without a notification service, an "up to date" result shows in the menu for a few seconds instead. These checks do not install anything.
 
 ### Launch at login
 

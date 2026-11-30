@@ -22,6 +22,7 @@ static Atom net_active_window, net_wm_name, utf8_string;
 static int xkb_event;
 static guint save_timer;
 static guint update_timer;
+static guint update_notice_timer; /* nonzero while a result waits in the menu */
 static guint revision = 1;
 static char *tray_context, *tray_error;
 static int tray_paused;
@@ -1015,6 +1016,33 @@ void native_post_update_result(const char *kind, const char *value) {
     g_source_attach(source, g_main_context_default());
     g_source_unref(source);
 }
+/* How long the menu keeps a result that no notification could show. */
+#define UPDATE_NOTICE_SECONDS 20
+static gboolean clear_update_notice(gpointer data) {
+    (void)data;
+    update_notice_timer = 0;
+    emit("update-notice", "", "");
+    return G_SOURCE_REMOVE;
+}
+static void notification_sent(GObject *source, GAsyncResult *result, gpointer message) {
+    GError *error = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+    if (reply) {
+        g_variant_unref(reply);
+    } else {
+        /* No notification service is running, as on a bare Sway or Hyprland
+         * session, or it refused the call: the result would be lost, so the
+         * menu's update line shows it for a while instead. */
+        fprintf(stderr, "insomemo: cannot show a notification: %s\n", error->message);
+        emit("update-notice", message, "");
+        if (update_notice_timer)
+            g_source_remove(update_notice_timer);
+        update_notice_timer =
+            g_timeout_add_seconds(UPDATE_NOTICE_SECONDS, clear_update_notice, NULL);
+    }
+    g_clear_error(&error);
+    g_free(message);
+}
 void native_show_update_result(const char *message) {
     if (!bus)
         return;
@@ -1024,7 +1052,7 @@ void native_show_update_result(const char *message) {
                                          "Update Check", message, g_variant_new_strv(NULL, 0),
                                          g_variant_new_array(G_VARIANT_TYPE("{sv}"), NULL, 0), 5000),
                            G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, -1,
-                           NULL, NULL, NULL);
+                           NULL, notification_sent, g_strdup(message));
 }
 static gboolean periodic_update(gpointer data) {
     (void)data;
