@@ -40,7 +40,7 @@ Native code follows [.clang-format](.clang-format), with a 100-column limit.
 
 ## Releasing
 
-Releases are prepared by [release-please](https://github.com/googleapis/release-please). After each merge to `main`, it keeps a release pull request open, titled like `chore: release 0.4.0`, that sets the next version in `Cargo.toml` and `Cargo.lock` and adds the changes to `CHANGELOG.md`. While Insomemo is below 1.0, `feat:` raises the minor version (0.3.5 to 0.4.0), `fix:` and `perf:` the patch version (0.3.5 to 0.3.6), and a breaking change also the minor version. Titles of other types are left out of the changelog and start no release.
+Releases are prepared by [release-please](https://github.com/googleapis/release-please). After each merge to `main`, it keeps a release pull request open, titled like `chore(main): release 0.4.0`, that sets the next version in `Cargo.toml` and `Cargo.lock` and adds the changes to `CHANGELOG.md`. While Insomemo is below 1.0, `feat:` raises the minor version (0.3.5 to 0.4.0), `fix:` and `perf:` the patch version (0.3.5 to 0.3.6), and a breaking change also the minor version. Titles of other types are left out of the changelog and start no release.
 
 To release, merge the release pull request. release-please then tags the merge and creates a draft release with the changelog, and the release workflow tests and builds every platform, attaches the files and their checksums, puts the install notes above the changelog, and publishes the release. Until then the release stays a draft, so the app's update feed never points at a release without its files. If the build fails, fix the cause and re-run the failed jobs from the Actions tab; the draft waits.
 
@@ -50,7 +50,7 @@ Pushing a tag by hand still runs the release workflow, for a tag that matches th
 
 A pre-release updates to its final release: the app's bundle version, which Sparkle compares, drops the suffix's separators, so `0.4.0-rc.1` becomes `0.4.0rc1`, which comes before `0.4.0` ([scripts/bundle-version.sh](scripts/bundle-version.sh)). Pre-releases are not offered as updates to anyone, so testers install them from the releases page.
 
-Sparkle's update window lists the titles of the commits since the previous release, or since the previous final release for a final one, without their `fix:` or `feat:` prefix. Release pull requests and titles of other types, such as `docs:` or `ci:`, are left out.
+Sparkle's update window lists the titles of the commits since the previous release, or since the previous final release for a final one, without their `fix:` or `feat:` prefix or pull request number. A title with `!` is listed as a "Breaking change:" whatever its type. Release pull requests and titles of other types, such as `docs:` or `ci:`, are left out.
 
 The macOS app updates itself from `appcast.xml`, a feed the workflow adds to each release. Sparkle installs only updates signed with the project's private EdDSA key. Create the key once with Sparkle's `generate_keys` tool, which Xcode downloads with the package (Xcode → Settings → Locations shows the DerivedData folder):
 

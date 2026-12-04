@@ -12,6 +12,13 @@ permissions:
 jobs:
   release-please:
     runs-on: ubuntu-24.04
+    # One run at a time, so two quick merges cannot both create the release. A
+    # run waiting behind another is replaced by a newer one, which is enough:
+    # every run works from the whole state of main. The build in the release
+    # job below is not part of the group, so it never holds up the next run.
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
     permissions:
       contents: write
       issues: write
@@ -21,7 +28,8 @@ jobs:
       tag: ${{ steps.release.outputs.tag_name }}
     steps:
       - id: release
-        uses: googleapis/release-please-action@v5
+        # Pinned to a commit, as this job can write to the repository.
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
 
   release:
     needs: release-please

@@ -30,9 +30,16 @@ struct App {
     /// Persistent condition (missing permission) shown when no error is active.
     warning: String,
     save_failed: bool,
+    save_error: Option<String>,
     fatal_error: Option<String>,
     login: login::Status,
+    /// The `--config` and `--state-dir` options this run was given, which Launch
+    /// at Login keeps so the next login uses the same settings and memory.
+    startup_args: Vec<String>,
     update_status: updates::Status,
+    /// A manual check's result that no notification could show, kept on the
+    /// menu's update line until the next check or the native side clears it.
+    update_notice: String,
     manual_update_check: bool,
 }
 
@@ -75,11 +82,37 @@ fn select_layout(layout: &str) -> bool {
 }
 
 /// Pin/forget menu contents, labelled here so both trays read the same text.
+fn context_token(engine: &Engine) -> Option<String> {
+    engine.active.as_ref().map(|context| {
+        serde_json::to_string(&(
+            &context.app,
+            &context.key,
+            &context.site_key,
+            &engine.current_layout,
+        ))
+        .unwrap()
+    })
+}
+
+fn scope_action(engine: &mut Engine, scope: &str, token: &str, pin: bool) -> bool {
+    if context_token(engine).as_deref() != Some(token) {
+        return false;
+    }
+    Scope::parse(scope).is_some_and(|scope| {
+        if pin {
+            engine.toggle_pin(scope)
+        } else {
+            engine.forget(scope)
+        }
+    })
+}
+
 fn menu_json(
     engine: &Engine,
     layouts: &[Layout],
     login: login::Status,
     update: &updates::Status,
+    update_notice: &str,
     config_dir: &std::path::Path,
 ) -> String {
     let name = |id: &str| {
@@ -89,6 +122,7 @@ fn menu_json(
             .map_or_else(|| id.to_owned(), |l| l.name.clone())
     };
     let context = engine.active.as_ref();
+    let context_token = context_token(engine);
     let scopes: Vec<_> = engine
         .scopes()
         .into_iter()
@@ -117,11 +151,15 @@ fn menu_json(
         name(&engine.current_layout)
     };
     serde_json::json!({
+        "context_token": context_token.unwrap_or_default(),
         "pin_title": format!("Always Use {current} In"),
         "pins": engine.pin_count(),
         "login": login.id(),
         "auto_updates": engine.state.auto_check_updates,
-        "update_label": update.detail(),
+        "update_label": match update.detail() {
+            label if label.is_empty() => update_notice.to_owned(),
+            label => label,
+        },
         "update_available": update.can_open(),
         "update_checking": matches!(update, updates::Status::Checking),
         "version": env!("CARGO_PKG_VERSION"),
@@ -174,6 +212,7 @@ fn update_tray() {
             &app.layouts,
             app.login,
             &app.update_status,
+            &app.update_notice,
             config_dir,
         );
         let message = if app.error.is_empty() {
@@ -205,14 +244,16 @@ fn flush() {
             match app.store.save(&app.engine.state) {
                 Ok(()) => {
                     app.engine.dirty = false;
-                    if app.save_failed {
+                    if app.save_failed && app.save_error.as_deref() == Some(app.error.as_str()) {
                         app.error.clear();
                     }
                     app.save_failed = false;
+                    app.save_error = None;
                 }
                 Err(e) => {
                     eprintln!("insomemo: {e}");
-                    app.error = e;
+                    app.error = e.clone();
+                    app.save_error = Some(e);
                     app.save_failed = true;
                 }
             }
@@ -230,6 +271,7 @@ fn start_update_check(manual: bool) {
             return false;
         }
         app.update_status = updates::Status::Checking;
+        app.update_notice.clear();
         app.manual_update_check = manual;
         true
     });
@@ -275,6 +317,17 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
         if let Some(message) = message {
             unsafe { native::native_show_update_result(cstring(&message).as_ptr()) };
         }
+        return;
+    }
+    if kind == "update-notice" {
+        // The notification service did not show a result; first is the text to
+        // keep in the menu, or empty to remove it.
+        APP.with(|slot| {
+            if let Some(app) = slot.borrow_mut().as_mut() {
+                app.update_notice = first.to_owned();
+            }
+        });
+        update_tray();
         return;
     }
     if kind == "check-updates" || kind == "check-updates-manual" {
@@ -377,6 +430,13 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
         let mut save = false;
         let desired = match kind {
             "context" => engine.focus_site(first, second, window_id, site),
+            #[cfg(target_os = "linux")]
+            "context-observed" => {
+                engine.observe_focus(first, second);
+                None
+            }
+            #[cfg(target_os = "linux")]
+            "restore-context" => engine.restore_observed(),
             "layout" => {
                 save = engine.layout_changed(first);
                 None
@@ -397,11 +457,11 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 None
             }
             "pin" => {
-                save = Scope::parse(first).is_some_and(|scope| engine.toggle_pin(scope));
+                save = scope_action(engine, first, second, true);
                 None
             }
             "forget" => {
-                save = Scope::parse(first).is_some_and(|scope| engine.forget(scope));
+                save = scope_action(engine, first, second, false);
                 None
             }
             "clear-pins" => {
@@ -416,7 +476,7 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 None
             }
             "login-toggle" => {
-                match login::set(app.login != login::Status::On) {
+                match login::set(matches!(app.login, login::Status::Off), &app.startup_args) {
                     Ok(status) => app.login = status,
                     Err(e) => {
                         eprintln!("insomemo: {e}");
@@ -449,7 +509,7 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                         app.error.clear();
                     }
                     // Only focus-driven restores; menu actions are the user's own switch.
-                    let automatic = kind == "context" || kind == "pause";
+                    let automatic = matches!(kind, "context" | "pause" | "restore-context");
                     if automatic {
                         unsafe { native::native_indicate_switch() }
                     }
@@ -507,6 +567,18 @@ pub unsafe extern "C" fn switcher_context(
     event_with_context("context", &app, &title, &string(window_id), &string(site));
 }
 
+/// Prints a line to standard output. A reader that has gone, as when the next
+/// command of a pipeline fails to start, ends the output quietly, as it does
+/// for other commands; `println!` would panic. Any other failure, such as a
+/// full disk behind a redirect, is still an error.
+fn out(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    match writeln!(std::io::stdout(), "{text}") {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
+        result => result.map_err(|e| format!("Cannot write to standard output: {e}")),
+    }
+}
+
 fn run() -> Result<(), String> {
     let config_root = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -520,26 +592,27 @@ fn run() -> Result<(), String> {
         dir = legacy_dir;
     }
     let mut config_path = None;
+    let mut state_dir_arg = None;
     let mut check = false;
     let mut list = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--help" | "-h" => {
-                println!(
-                    "insomemo — context-aware keyboard layout memory\n\nUsage: insomemo [--config PATH] [--state-dir DIR]\n       insomemo --check | --list-layouts | --print-default-config\n\n--check                 Validate configuration and state without starting the daemon\n--list-layouts          Print installed layout IDs as JSON\n--print-default-config  Print the optional config.json template\n--state-dir DIR         Override the private configuration/state directory\n--config PATH           Read configuration from a different JSON file\n--version              Print version\n\nmacOS: grant Accessibility access for window/tab tracking.\nLinux: X11, Sway, and Hyprland; requires a StatusNotifier tray host."
-                );
+                out(&format!(
+                    "insomemo — context-aware keyboard layout memory\n\nUsage: insomemo [--config PATH] [--state-dir DIR]\n       insomemo --check | --list-layouts | --print-default-config\n\n--check                 Validate configuration and state without starting the daemon\n--list-layouts          Print installed layout IDs as JSON\n--print-default-config  Print the optional config.json template\n--state-dir DIR         Override the private configuration/state directory\n--config PATH           Read configuration from a different JSON file\n--version              Print version\n\nExit status: 0 on success, {EXIT_ALREADY_RUNNING} if another instance owns the state directory, 1 on any other failure.\n\nmacOS: grant Accessibility access for window/tab tracking.\nLinux: X11, Sway, and Hyprland; requires a StatusNotifier tray host."
+                ))?;
                 return Ok(());
             }
             "--version" | "-V" => {
-                println!("insomemo {}", env!("CARGO_PKG_VERSION"));
+                out(&format!("insomemo {}", env!("CARGO_PKG_VERSION")))?;
                 return Ok(());
             }
             "--print-default-config" => {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&Config::default()).unwrap()
-                );
+                if args.next().is_some() {
+                    return Err("--print-default-config takes no additional arguments".into());
+                }
+                out(&serde_json::to_string_pretty(&Config::default()).unwrap())?;
                 return Ok(());
             }
             "--config" => {
@@ -547,21 +620,47 @@ fn run() -> Result<(), String> {
                     args.next().ok_or("--config requires a path")?,
                 ))
             }
-            "--state-dir" => dir = PathBuf::from(args.next().ok_or("--state-dir requires a path")?),
+            "--state-dir" => {
+                let path = PathBuf::from(args.next().ok_or("--state-dir requires a path")?);
+                dir = path.clone();
+                state_dir_arg = Some(path);
+            }
             "--check" => check = true,
             "--list-layouts" => list = true,
             _ => return Err(format!("Unknown argument {arg}; use --help")),
         }
     }
-    let config = Config::load(&config_path.unwrap_or_else(|| dir.join("config.json")))?;
+    if check && list {
+        return Err("--check and --list-layouts cannot be used together".into());
+    }
+    // Only options given explicitly: without them, a login finds the same
+    // default directory, and its legacy name, as this run did.
+    let mut startup_args = Vec::new();
+    for (option, path) in [("--config", &config_path), ("--state-dir", &state_dir_arg)] {
+        if let Some(path) = path {
+            // The login entry starts from another directory.
+            let path = std::path::absolute(path).unwrap_or_else(|_| path.clone());
+            startup_args.push(option.to_owned());
+            startup_args.push(path.to_string_lossy().into_owned());
+        }
+    }
+    let explicit_config = config_path.is_some();
+    let config = match Config::load(&config_path.unwrap_or_else(|| dir.join("config.json"))) {
+        Ok(config) => config,
+        Err(error) if list && !explicit_config => {
+            eprintln!("insomemo: {error}; listing layouts using the default keyboard");
+            Config::default()
+        }
+        Err(error) => return Err(error),
+    };
     if check {
         let store = Store::open(&dir)?;
         let state = store.load()?;
-        println!(
+        out(&format!(
             "Configuration valid; {} saved contexts; state: {}",
             state.entries.len(),
             store.path.display()
-        );
+        ))?;
         return Ok(());
     }
     #[allow(unused_mut)]
@@ -572,10 +671,7 @@ fn run() -> Result<(), String> {
         WAYLAND.with(|w| *w.borrow_mut() = Some(backend));
     }
     if list {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&installed_layouts()?).unwrap()
-        );
+        out(&serde_json::to_string_pretty(&installed_layouts()?).unwrap())?;
         return Ok(());
     }
     let store = Store::open(&dir)?;
@@ -588,9 +684,12 @@ fn run() -> Result<(), String> {
             error: String::new(),
             warning: String::new(),
             save_failed: false,
+            save_error: None,
             fatal_error: None,
             login: login::Status::Unsupported,
+            startup_args,
             update_status: updates::Status::Idle,
+            update_notice: String::new(),
             manual_update_check: false,
         })
     });
@@ -634,6 +733,11 @@ fn alert(error: &str) {
     }
 }
 
+/// The exit status of a copy that finds another one running: sysexits'
+/// EX_TEMPFAIL, "not really an error". The systemd units do not restart a copy
+/// that exits with it.
+const EXIT_ALREADY_RUNNING: i32 = 75;
+
 /// Runs Insomemo and returns the process exit status.
 pub fn launch() -> i32 {
     match run() {
@@ -642,7 +746,11 @@ pub fn launch() -> i32 {
             eprintln!("insomemo: {error}");
             #[cfg(target_os = "macos")]
             alert(&error);
-            1
+            if error == storage::BUSY {
+                EXIT_ALREADY_RUNNING
+            } else {
+                1
+            }
         }
     }
 }
@@ -658,6 +766,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn stale_scope_actions_do_not_change_the_new_context() {
+        let mut engine = Engine::new(Config::default(), engine::State::default());
+        engine.layout_changed("en");
+        engine.focus("first", "");
+        let old = context_token(&engine).unwrap();
+        engine.focus("second", "");
+        engine.layout_changed("ua");
+        let entries = engine.state.entries.clone();
+        assert!(!scope_action(&mut engine, "app", &old, true));
+        assert!(!scope_action(&mut engine, "app", &old, false));
+        assert!(engine.state.pins.is_empty());
+        assert_eq!(engine.state.entries, entries);
+        let current = context_token(&engine).unwrap();
+        assert!(scope_action(&mut engine, "app", &current, true));
+        assert_eq!(
+            engine.state.pins.get("second").map(String::as_str),
+            Some("ua")
+        );
+        engine.layout_changed("en");
+        assert!(!scope_action(&mut engine, "app", &current, true));
+    }
+
+    #[test]
     fn menu_state_gives_settings_the_version_and_config_folder() {
         let engine = Engine::new(Config::default(), engine::State::default());
         let menu = menu_json(
@@ -665,6 +796,7 @@ mod tests {
             &[],
             login::Status::Off,
             &updates::Status::Idle,
+            "",
             std::path::Path::new("/home/user/.config/insomemo"),
         );
         let menu: serde_json::Value = serde_json::from_str(&menu).unwrap();
@@ -673,6 +805,38 @@ mod tests {
         assert_eq!(menu["login"], "off");
         assert_eq!(menu["auto_updates"], false);
         assert_eq!(menu["update_checking"], false);
+    }
+
+    #[test]
+    fn an_undelivered_result_fills_only_an_empty_update_line() {
+        let engine = Engine::new(Config::default(), engine::State::default());
+        let label = |update: &updates::Status, notice: &str| {
+            let menu = menu_json(
+                &engine,
+                &[],
+                login::Status::Off,
+                update,
+                notice,
+                std::path::Path::new("/c"),
+            );
+            let menu: serde_json::Value = serde_json::from_str(&menu).unwrap();
+            menu["update_label"].as_str().unwrap().to_owned()
+        };
+        // "Up to date" has no label of its own, so the notice shows.
+        assert_eq!(
+            label(&updates::Status::Current, "Insomemo is up to date."),
+            "Insomemo is up to date."
+        );
+        assert_eq!(label(&updates::Status::Current, ""), "");
+        // Results with a label keep it.
+        assert_eq!(
+            label(&updates::Status::Available("v1.0.0".into()), "stale"),
+            "Version v1.0.0 available — Open Releases…"
+        );
+        assert_eq!(
+            label(&updates::Status::Checking, "stale"),
+            "Checking for updates…"
+        );
     }
 
     #[test]

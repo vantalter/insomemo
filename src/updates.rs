@@ -2,7 +2,7 @@
 use serde_json::Value;
 use std::process::Command;
 
-const RELEASES: &str = "https://api.github.com/repos/vantalter/insomemo/releases?per_page=100";
+const RELEASES: &str = "https://api.github.com/repos/vantalter/insomemo/releases/latest";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Status {
@@ -57,10 +57,14 @@ fn numeric(tag: &str) -> Option<[u64; 3]> {
 
 pub fn parse_releases(body: &str, current: &str) -> Result<Status, String> {
     let releases: Value = serde_json::from_str(body).map_err(|_| "Invalid release response")?;
-    let list = releases.as_array().ok_or("Invalid release response")?;
+    let list: Vec<&Value> = match &releases {
+        Value::Array(items) => items.iter().collect(),
+        Value::Object(_) => vec![&releases],
+        _ => return Err("Invalid release response".into()),
+    };
     let mut best: Option<([u64; 3], String)> = None;
     for release in list {
-        if release["draft"] == true {
+        if release["draft"] == true || release["prerelease"] == true {
             continue;
         }
         let Some(tag) = release["tag_name"].as_str() else {
@@ -107,7 +111,7 @@ pub fn fetch() -> Result<Status, String> {
             "--connect-timeout",
             "5",
             "--max-filesize",
-            "1048576",
+            "4194304",
             "--header",
             "Accept: application/vnd.github+json",
             "--header",
@@ -127,14 +131,18 @@ pub fn fetch() -> Result<Status, String> {
 mod tests {
     use super::*;
     #[test]
-    fn published_prereleases_and_numeric_tags() {
-        let releases = r#"[{"tag_name":"v0.2.9","prerelease":true},{"tag_name":"v0.2.10","prerelease":true},{"tag_name":"v0.3.0-beta","prerelease":true},{"tag_name":"v9.0.0","draft":true}]"#;
+    fn stable_releases_and_numeric_tags() {
+        let releases = r#"[{"tag_name":"v0.2.9"},{"tag_name":"v0.2.10"},{"tag_name":"v0.3.0-beta","prerelease":true},{"tag_name":"v9.0.0","draft":true}]"#;
         assert_eq!(
             parse_releases(releases, "0.2.9").unwrap(),
             Status::Available("v0.2.10".into())
         );
         assert_eq!(parse_releases(releases, "0.2.10").unwrap(), Status::Current);
         assert!(parse_releases("{}", "0.2.9").is_err());
+        assert_eq!(
+            parse_releases(r#"{"tag_name":"v0.2.10","prerelease":false}"#, "0.2.9").unwrap(),
+            Status::Available("v0.2.10".into())
+        );
     }
 
     #[test]

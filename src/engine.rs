@@ -96,6 +96,9 @@ pub struct Engine {
     pending: Option<String>,
     /// The latest manual change, learned once it settles; see `settle`.
     unsettled: Option<Choice>,
+    /// `observe_focus` saw the context change, and its layout is not applied yet.
+    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    restore_due: bool,
     /// Session-only contexts keyed by window identity; bounded like `state.entries`.
     windows: BTreeMap<String, Entry>,
     /// Pins on session-only contexts, which cannot be persisted either.
@@ -112,6 +115,10 @@ impl Engine {
             .map(|(k, v)| (k.clone(), v.used))
             .collect();
         order.sort_by_key(|(_, used)| *used);
+        let excess = order.len().saturating_sub(CAPACITY);
+        for (key, _) in order.drain(..excess) {
+            state.entries.remove(&key);
+        }
         for (i, (key, _)) in order.iter().enumerate() {
             state.entries.get_mut(key).unwrap().used = i as u64 + 1;
         }
@@ -122,9 +129,10 @@ impl Engine {
             active: None,
             current_layout: String::new(),
             paused: false,
-            dirty: false,
+            dirty: excess > 0,
             pending: None,
             unsettled: None,
+            restore_due: false,
             windows: BTreeMap::new(),
             window_pins: BTreeMap::new(),
             clock,
@@ -165,7 +173,12 @@ impl Engine {
                 crate::native::title_hash(&format!("window:{window_id}"))
             )
         } else if track && !title.is_empty() {
-            format!("{app}:{}", crate::native::title_hash(&title))
+            let identity = if site.is_empty() {
+                title.clone()
+            } else {
+                serde_json::to_string(&(site, &title)).unwrap()
+            };
+            format!("{app}:{}", crate::native::title_hash(&identity))
         } else {
             app.to_owned()
         };
@@ -175,16 +188,28 @@ impl Engine {
                 crate::native::title_hash(&format!("site:{site}"))
             )
         });
-        let unchanged = self.active.as_ref().is_some_and(|c| c.key == key);
-        self.active = Some(Context {
+        self.activate(Context {
             app: app.into(),
             title,
-            key: key.clone(),
+            key,
             window_id: window_id.into(),
             session,
             site: site.into(),
-            site_key: site_key.clone(),
-        });
+            site_key,
+        })
+    }
+
+    fn activate(&mut self, context: Context) -> Option<String> {
+        let app_id = context.app.clone();
+        let app = app_id.as_str();
+        let key = context.key.clone();
+        let site_key = context.site_key.clone();
+        let session = context.session;
+        let unchanged = self
+            .active
+            .as_ref()
+            .is_some_and(|c| c.key == key && c.site_key == site_key);
+        self.active = Some(context);
         if unchanged {
             return None;
         }
@@ -197,7 +222,7 @@ impl Engine {
             None
         };
         let pinned = session_pin
-            .or_else(|| self.state.pins.get(&key))
+            .or_else(|| (key != app).then(|| self.state.pins.get(&key)).flatten())
             .or_else(|| self.state.pins.get(site_key.as_ref()?))
             .or_else(|| self.state.pins.get(app))
             .cloned();
@@ -214,12 +239,14 @@ impl Engine {
                 e.used = self.clock;
                 e.layout.clone()
             })
-        } else {
+        } else if key != app {
             self.state.entries.get_mut(&key).map(|e| {
                 self.dirty = true; // Persist recency on the next save or graceful exit.
                 e.used = self.clock;
                 e.layout.clone()
             })
+        } else {
+            None
         };
         let desired = exact
             .or_else(|| {
@@ -343,17 +370,48 @@ impl Engine {
         self.settle();
         self.paused = !self.paused;
         self.pending = None;
-        if !self.paused
-            && let Some(context) = self.active.take()
-        {
-            return self.focus_site(
-                &context.app,
-                &context.title,
-                &context.window_id,
-                &context.site,
-            );
+        if !self.paused {
+            return self.restore_context();
         }
         None
+    }
+
+    /// Observe a compositor snapshot without switching yet: a manual layout
+    /// change in the same batch must be learned before the context is restored.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn observe_focus(&mut self, app: &str, title: &str) {
+        let identity = |engine: &Self| {
+            engine
+                .active
+                .as_ref()
+                .map(|c| (c.key.clone(), c.site_key.clone()))
+        };
+        let before = identity(self);
+        let _ = self.focus_site(app, title, "", "");
+        self.pending = None;
+        let after = identity(self);
+        self.restore_due = after.is_some() && after != before;
+    }
+
+    /// Applies the layout of a context `observe_focus` saw change, unless the
+    /// user chose a layout since: a choice made after the focus change wins,
+    /// even over a pin, as it does where focus and layout arrive separately.
+    /// Nothing is applied when the context did not change, so a title change
+    /// does not undo a layout chosen in the same batch.
+    #[cfg(any(target_os = "linux", test))]
+    pub fn restore_observed(&mut self) -> Option<String> {
+        let due = std::mem::take(&mut self.restore_due);
+        if !due || self.unsettled.is_some() {
+            return None;
+        }
+        self.restore_context()
+    }
+
+    pub fn restore_context(&mut self) -> Option<String> {
+        let context = self.active.take()?;
+        // Reuse the normalized identity; cleaning an already-clean title can
+        // strip another unread badge or suffix and select a different context.
+        self.activate(context)
     }
 
     pub fn force_default(&mut self, layout: &str) -> Option<String> {
@@ -602,6 +660,74 @@ mod tests {
     }
 
     #[test]
+    fn a_manual_choice_in_a_pinned_app_is_not_undone_by_a_title_event() {
+        // wayland.rs orders a batch with a title event and a layout change as
+        // context-observed, layout, restore-context.
+        let mut e = engine();
+        e.focus("app", "");
+        e.layout_changed("de");
+        assert!(e.toggle_pin(Scope::App));
+        e.observe_focus("app", "");
+        assert!(e.layout_changed("ua"));
+        assert_eq!(e.restore_observed(), None);
+        assert_eq!(e.current_layout, "ua");
+        // The choice is still learned, so removing the pin restores it.
+        e.settle();
+        assert_eq!(e.state.entries["app"].layout, "ua");
+    }
+
+    #[test]
+    fn a_manual_choice_after_focusing_a_pinned_app_wins_over_the_pin() {
+        let mut e = engine();
+        e.focus("b", "");
+        e.layout_changed("de");
+        assert!(e.toggle_pin(Scope::App));
+        e.focus("a", "");
+        e.observe_focus("b", "");
+        assert!(e.layout_changed("ua"));
+        assert_eq!(e.restore_observed(), None);
+        assert_eq!(e.current_layout, "ua");
+    }
+
+    #[test]
+    fn a_focus_change_without_a_layout_choice_is_restored() {
+        let mut e = engine();
+        e.focus("b", "");
+        e.layout_changed("de");
+        e.focus("a", "");
+        e.selected("en", true);
+        e.observe_focus("b", "");
+        assert_eq!(e.restore_observed(), Some("de".into()));
+        // Applied once: a second restore finds nothing due.
+        e.selected("de", true);
+        assert_eq!(e.restore_observed(), None);
+    }
+
+    #[test]
+    fn a_title_event_alone_does_not_reapply_a_pin() {
+        let mut e = engine();
+        e.focus("app", "");
+        e.layout_changed("de");
+        assert!(e.toggle_pin(Scope::App));
+        // The user later chose Ukrainian in the pinned app, and it settled.
+        assert!(e.layout_changed("ua"));
+        e.settle();
+        e.observe_focus("app", "");
+        assert_eq!(e.restore_observed(), None);
+        assert_eq!(e.current_layout, "ua");
+    }
+
+    #[test]
+    fn resuming_from_pause_still_applies_the_context() {
+        let mut e = engine();
+        e.focus("app", "");
+        e.layout_changed("de");
+        e.toggle_pause();
+        e.selected("en", true);
+        assert_eq!(e.toggle_pause(), Some("de".into()));
+    }
+
+    #[test]
     fn lru_evicts_least_recently_used_including_defaults() {
         let mut e = engine();
         for i in 0..CAPACITY {
@@ -678,6 +804,73 @@ mod tests {
         let newer = r#"{"version":1,"entries":{},"default_layout":"ua","future_flag":true}"#;
         let state: State = serde_json::from_str(newer).unwrap();
         assert_eq!(state.default_layout.as_deref(), Some("ua"));
+    }
+
+    #[test]
+    fn empty_titles_keep_site_priority_over_app_pins_and_memory() {
+        let mut e = engine();
+        e.config.title_tracking_apps.push("browser".into());
+        e.focus_site("browser", "Inbox", "", "example.com");
+        e.toggle_pin(Scope::App); // English
+        e.layout_changed("ua");
+        e.toggle_pin(Scope::Site);
+        e.focus("other", "");
+        e.layout_changed("de");
+        assert_eq!(
+            e.focus_site("browser", "", "", "example.com"),
+            Some("ua".into())
+        );
+        e.selected("ua", true);
+        e.clear_pins();
+        // The app fallback and site memory differ even without any pins.
+        e.state.entries.get_mut("browser").unwrap().layout = "en".into();
+        e.focus("other", "");
+        e.selected("de", true);
+        assert_eq!(
+            e.focus_site("browser", "", "", "example.com"),
+            Some("ua".into())
+        );
+    }
+
+    #[test]
+    fn site_pins_are_rechecked_even_when_the_title_key_is_unchanged() {
+        let mut e = engine();
+        e.config.title_tracking_apps.push("browser".into());
+        e.focus_site("browser", "", "", "first.example");
+        assert!(e.toggle_pin(Scope::Site));
+        e.focus_site("browser", "", "", "second.example");
+        e.layout_changed("ua");
+        assert!(e.toggle_pin(Scope::Site));
+        assert_eq!(
+            e.focus_site("browser", "", "", "first.example"),
+            Some("en".into())
+        );
+        e.selected("en", true);
+        assert_eq!(
+            e.focus_site("browser", "", "", "second.example"),
+            Some("ua".into())
+        );
+    }
+
+    #[test]
+    fn identical_titles_on_different_sites_restore_independent_choices() {
+        let mut e = engine();
+        e.config.title_tracking_apps.push("browser".into());
+        e.focus_site("browser", "Inbox", "", "first.example");
+        e.layout_changed("ua");
+        let first_key = e.active.as_ref().unwrap().key.clone();
+        e.focus_site("browser", "Inbox", "", "second.example");
+        assert_ne!(e.active.as_ref().unwrap().key, first_key);
+        e.layout_changed("de");
+        assert_eq!(
+            e.focus_site("browser", "Inbox", "", "first.example"),
+            Some("ua".into())
+        );
+        e.selected("ua", true);
+        assert_eq!(
+            e.focus_site("browser", "Inbox", "", "second.example"),
+            Some("de".into())
+        );
     }
 
     #[test]

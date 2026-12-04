@@ -33,11 +33,22 @@ notes=$(git -C "$root" log --no-merges --format=%H ${previous:+"$previous..HEAD"
         esac
     done |
     grep -v '^Release [0-9]' |
-    # Conventional Commits types: changes users notice lose their prefix, the
-    # rest (release pull requests, docs, CI, tests, …) are left out.
-    grep -Ev '^(chore|docs|ci|test|build|style|refactor)(\([^)]*\))?!?:' |
-    sed -E 's/^(feat|fix|perf|revert|deps)(\([^)]*\))?!?: *//' |
-    awk '{ print toupper(substr($0, 1, 1)) substr($0, 2) }' |
+    # Conventional Commits titles. Changes users notice lose their type prefix
+    # and the pull request number, and a breaking change, of any type, says so.
+    # The rest (release pull requests, docs, CI, tests, …) is left out.
+    grep -Ev '^(chore|docs|ci|test|build|style|refactor)(\([^)]*\))?:' |
+    awk '{
+        line = $0
+        prefix = ""
+        if (match(line, /^[a-z]+(\([^)]*\))?!: */)) {
+            prefix = "Breaking change: "
+            line = substr(line, RLENGTH + 1)
+        } else if (match(line, /^(feat|fix|perf|revert|deps)(\([^)]*\))?: */)) {
+            line = substr(line, RLENGTH + 1)
+        }
+        sub(/ \(#[0-9]+\)$/, "", line)
+        print prefix toupper(substr(line, 1, 1)) substr(line, 2)
+    }' |
     sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's|.*|<li>&</li>|')
 
 cat <<EOF

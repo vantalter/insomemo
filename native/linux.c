@@ -22,6 +22,7 @@ static Atom net_active_window, net_wm_name, utf8_string;
 static int xkb_event;
 static guint save_timer;
 static guint update_timer;
+static guint update_notice_timer; /* nonzero while a result waits in the menu */
 static guint revision = 1;
 static char *tray_context, *tray_error;
 static int tray_paused;
@@ -29,6 +30,11 @@ static JsonArray *tray_layouts;
 static char *last_layouts;
 static JsonObject *tray_menu; /* pin/forget scopes, labelled by Rust */
 static char *last_menu;
+typedef struct { char *kind, *value, *context, *label; gboolean checked, enabled; } MenuAction;
+static GHashTable *menu_actions;
+static GQueue action_order = G_QUEUE_INIT;
+static GArray *pin_ids, *forget_ids, *layout_ids;
+static int next_action_id = 1000;
 static guint badge_timer;       /* nonzero while the automatic-switch badge shows */
 static char *icon_theme_path;   /* Insomemo's symbolic icons; NULL uses the theme */
 static int dark_ink;            /* dark-ink icons, for light panels */
@@ -125,7 +131,7 @@ static void group_names(char *names[XkbNumKbdGroups]) {
                 continue;
             char *name = XGetAtomName(display, keyboard->names->groups[i]);
             if (name) {
-                names[i] = g_strdup(name);
+                names[i] = g_utf8_make_valid(name, -1);
                 XFree(name);
             }
         }
@@ -209,14 +215,14 @@ static void read_layout(void) {
     free_group_names(names);
 }
 
-static unsigned char *property(Window window, Atom name, Atom type, unsigned long *count) {
+static unsigned char *property(Window window, Atom name, Atom type, int expected_format, unsigned long *count) {
     Atom actual;
     int format;
     unsigned long after;
     unsigned char *data = NULL;
     if (XGetWindowProperty(display, window, name, 0, 4096, False, type,
                            &actual, &format, count, &after, &data) != Success ||
-        actual != type) {
+        actual != type || format != expected_format) {
         if (data)
             XFree(data);
         return NULL;
@@ -227,7 +233,7 @@ static unsigned char *property(Window window, Atom name, Atom type, unsigned lon
 static void read_context(void) {
     Window root = DefaultRootWindow(display);
     unsigned long count = 0;
-    unsigned char *data = property(root, net_active_window, XA_WINDOW, &count);
+    unsigned char *data = property(root, net_active_window, XA_WINDOW, 32, &count);
     Window window = data && count ? *(Window *)data : None;
     if (data)
         XFree(data);
@@ -260,7 +266,7 @@ static void read_context(void) {
         active_window = window;
         XSelectInput(display, window, PropertyChangeMask | FocusChangeMask | StructureNotifyMask);
     }
-    data = property(window, net_wm_name, utf8_string, &count);
+    data = property(window, net_wm_name, utf8_string, 8, &count);
     char *title = data ? g_utf8_make_valid((char *)data, count) : NULL;
     if (data)
         XFree(data);
@@ -404,6 +410,55 @@ static JsonObject *menu_scope(int index) {
                ? json_array_get_object_element(menu_scopes(), index)
                : NULL;
 }
+static void free_menu_action(gpointer data) {
+    MenuAction *action = data;
+    g_free(action->kind); g_free(action->value); g_free(action->context);
+    g_free(action->label); g_free(action);
+}
+static int add_menu_action(const char *kind, const char *value, const char *context,
+                           const char *label, gboolean checked, gboolean enabled) {
+    if (!menu_actions)
+        menu_actions = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, free_menu_action);
+    int id = next_action_id++;
+    MenuAction *action = g_new0(MenuAction, 1);
+    action->kind = g_strdup(kind); action->value = g_strdup(value);
+    action->context = g_strdup(context); action->label = g_strdup(label);
+    action->checked = checked; action->enabled = enabled;
+    g_hash_table_insert(menu_actions, GINT_TO_POINTER(id), action);
+    g_queue_push_tail(&action_order, GINT_TO_POINTER(id));
+    while (action_order.length > 4096)
+        g_hash_table_remove(menu_actions, g_queue_pop_head(&action_order));
+    return id;
+}
+static void capture_menu_actions(void) {
+    if (pin_ids) g_array_unref(pin_ids);
+    if (forget_ids) g_array_unref(forget_ids);
+    if (layout_ids) g_array_unref(layout_ids);
+    pin_ids = g_array_new(FALSE, FALSE, sizeof(int));
+    forget_ids = g_array_new(FALSE, FALSE, sizeof(int));
+    layout_ids = g_array_new(FALSE, FALSE, sizeof(int));
+    const char *context = tray_menu && json_object_has_member(tray_menu, "context_token")
+        ? json_object_get_string_member(tray_menu, "context_token") : "";
+    for (guint i = 0; i < scope_count(); i++) {
+        JsonObject *scope = menu_scope(i);
+        const char *value = json_object_get_string_member(scope, "id");
+        int pin = add_menu_action("pin", value, context,
+            json_object_get_string_member(scope, "pin_label"),
+            json_object_get_boolean_member(scope, "pinned"), TRUE);
+        int forget = add_menu_action("forget", value, context,
+            json_object_get_string_member(scope, "label"), FALSE,
+            json_object_get_boolean_member(scope, "learned"));
+        g_array_append_val(pin_ids, pin);
+        g_array_append_val(forget_ids, forget);
+    }
+    if (tray_layouts)
+        for (guint i = 0; i < json_array_get_length(tray_layouts); i++) {
+            JsonObject *layout = json_array_get_object_element(tray_layouts, i);
+            int id = add_menu_action("default", json_object_get_string_member(layout, "id"), "",
+                                     json_object_get_string_member(layout, "name"), FALSE, TRUE);
+            g_array_append_val(layout_ids, id);
+        }
+}
 
 static GVariant *properties(int id) {
     GVariantBuilder props;
@@ -476,6 +531,7 @@ static GVariant *properties(int id) {
     case 11: {
         const char *login = tray_menu ? json_object_get_string_member(tray_menu, "login") : NULL;
         label = "Launch at Login";
+        enabled = g_strcmp0(login, "unsupported") != 0;
         g_variant_builder_add(&props, "{sv}", "toggle-type", g_variant_new_string("checkmark"));
         g_variant_builder_add(&props, "{sv}", "toggle-state",
                               g_variant_new_int32(!g_strcmp0(login, "on")));
@@ -490,26 +546,19 @@ static GVariant *properties(int id) {
         break;
     }
     default:
-        if (id >= 200 && id < 300 && menu_scope(id - 200)) {
-            JsonObject *scope = menu_scope(id - 200);
-            label = json_object_get_string_member(scope, "pin_label");
-            g_variant_builder_add(&props, "{sv}", "toggle-type", g_variant_new_string("checkmark"));
-            g_variant_builder_add(
-                &props, "{sv}", "toggle-state",
-                g_variant_new_int32(json_object_get_boolean_member(scope, "pinned")));
+        if (id >= 1000) {
+            MenuAction *action = menu_actions ? g_hash_table_lookup(menu_actions, GINT_TO_POINTER(id)) : NULL;
+            if (action) {
+                label = action->label;
+                enabled = action->enabled;
+                if (!strcmp(action->kind, "pin")) {
+                    g_variant_builder_add(&props, "{sv}", "toggle-type", g_variant_new_string("checkmark"));
+                    g_variant_builder_add(&props, "{sv}", "toggle-state", g_variant_new_int32(action->checked));
+                }
+            } else enabled = FALSE;
             break;
         }
-        if (id >= 300 && id < 400 && menu_scope(id - 300)) {
-            JsonObject *scope = menu_scope(id - 300);
-            label = json_object_get_string_member(scope, "label");
-            enabled = json_object_get_boolean_member(scope, "learned");
-            break;
-        }
-        if (id >= 100 && tray_layouts && (guint)(id - 100) < json_array_get_length(tray_layouts))
-            label = json_object_get_string_member(
-                json_array_get_object_element(tray_layouts, id - 100), "name");
-        else
-            enabled = FALSE;
+        enabled = FALSE;
     }
     g_variant_builder_add(&props, "{sv}", "label", g_variant_new_string(label));
     g_variant_builder_add(&props, "{sv}", "enabled", g_variant_new_boolean(enabled));
@@ -529,13 +578,13 @@ static GVariant *menu_node(int id, int depth) {
             for (size_t i = 0; i < G_N_ELEMENTS(ids); i++)
                 g_variant_builder_add(&children, "v", menu_node(ids[i], next));
         }
-        if (id == 7 || id == 8)
-            for (guint i = 0; i < scope_count(); i++)
+        if ((id == 7 && pin_ids) || (id == 8 && forget_ids))
+            for (guint i = 0; i < (id == 7 ? pin_ids : forget_ids)->len; i++)
                 g_variant_builder_add(&children, "v",
-                                      menu_node((id == 7 ? 200 : 300) + (int)i, next));
-        if (id == 3 && tray_layouts)
-            for (guint i = 0; i < json_array_get_length(tray_layouts); i++)
-                g_variant_builder_add(&children, "v", menu_node(100 + i, next));
+                                      menu_node(g_array_index(id == 7 ? pin_ids : forget_ids, int, i), next));
+        if (id == 3 && layout_ids)
+            for (guint i = 0; i < layout_ids->len; i++)
+                g_variant_builder_add(&children, "v", menu_node(g_array_index(layout_ids, int, i), next));
     }
     return g_variant_new("(i@a{sv}@av)", id, properties(id), g_variant_builder_end(&children));
 }
@@ -561,18 +610,10 @@ static void clicked(int id, const char *event) {
         emit("open-updates", "", "");
     if (id == 17)
         emit("report", "", "");
-    if ((id >= 200 && id < 300 && menu_scope(id - 200)) ||
-        (id >= 300 && id < 400 && menu_scope(id - 300))) {
-        JsonObject *scope = menu_scope(id % 100);
-        char *scope_id = g_strdup(json_object_get_string_member(scope, "id"));
-        emit(id < 300 ? "pin" : "forget", scope_id, "");
-        g_free(scope_id);
-    }
-    if (id >= 100 && tray_layouts && (guint)(id - 100) < json_array_get_length(tray_layouts)) {
-        char *layout = g_strdup(json_object_get_string_member(
-            json_array_get_object_element(tray_layouts, id - 100), "id"));
-        emit("default", layout, "");
-        g_free(layout);
+    if (id >= 1000) {
+        MenuAction *action = menu_actions ? g_hash_table_lookup(menu_actions, GINT_TO_POINTER(id)) : NULL;
+        if (action && action->enabled)
+            emit(action->kind, action->value, action->context);
     }
 }
 
@@ -804,6 +845,7 @@ void native_update(const char *context, int paused, const char *error, const cha
         g_free(last_menu);
         last_menu = g_strdup(menu_json);
     }
+    capture_menu_actions();
     revision++;
     if (!bus)
         return;
@@ -974,6 +1016,33 @@ void native_post_update_result(const char *kind, const char *value) {
     g_source_attach(source, g_main_context_default());
     g_source_unref(source);
 }
+/* How long the menu keeps a result that no notification could show. */
+#define UPDATE_NOTICE_SECONDS 20
+static gboolean clear_update_notice(gpointer data) {
+    (void)data;
+    update_notice_timer = 0;
+    emit("update-notice", "", "");
+    return G_SOURCE_REMOVE;
+}
+static void notification_sent(GObject *source, GAsyncResult *result, gpointer message) {
+    GError *error = NULL;
+    GVariant *reply = g_dbus_connection_call_finish(G_DBUS_CONNECTION(source), result, &error);
+    if (reply) {
+        g_variant_unref(reply);
+    } else {
+        /* No notification service is running, as on a bare Sway or Hyprland
+         * session, or it refused the call: the result would be lost, so the
+         * menu's update line shows it for a while instead. */
+        fprintf(stderr, "insomemo: cannot show a notification: %s\n", error->message);
+        emit("update-notice", message, "");
+        if (update_notice_timer)
+            g_source_remove(update_notice_timer);
+        update_notice_timer =
+            g_timeout_add_seconds(UPDATE_NOTICE_SECONDS, clear_update_notice, NULL);
+    }
+    g_clear_error(&error);
+    g_free(message);
+}
 void native_show_update_result(const char *message) {
     if (!bus)
         return;
@@ -983,7 +1052,7 @@ void native_show_update_result(const char *message) {
                                          "Update Check", message, g_variant_new_strv(NULL, 0),
                                          g_variant_new_array(G_VARIANT_TYPE("{sv}"), NULL, 0), 5000),
                            G_VARIANT_TYPE("(u)"), G_DBUS_CALL_FLAGS_NO_AUTO_START, -1,
-                           NULL, NULL, NULL);
+                           NULL, notification_sent, g_strdup(message));
 }
 static gboolean periodic_update(gpointer data) {
     (void)data;

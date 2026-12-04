@@ -55,7 +55,7 @@ Insomemo works without any setup: change the layout in a window, tab, or chat, a
 
 On macOS, Insomemo lives in the menu bar, without a Dock icon; on Linux, in the tray of a StatusNotifier host. Its monochrome stacked-keyboard symbol renders white or dark to match the bar. The icon has no language label, since the system's input menu already shows the current layout; the menu's first line names the active context. Pausing dims the macOS icon while keeping its menu available. The purple macOS app icon uses the same keyboard mark with a static switch dot; source artwork and preparation notes are in [assets](assets/README.md).
 
-**Pause Auto-Switching** freezes both switching and learning. Resuming restores the focused context. **Force Default Layout** selects a layout immediately, sets the global fallback, and updates the current context and its app fallback. **Clear Cache** removes learned contexts and the tray-selected default; it retains a default explicitly specified in config. Clear/default actions use the same debounced persistence as manual layout changes.
+**Pause Auto-Switching** freezes both switching and learning. Resuming restores the focused context. On Linux, a middle-click on the tray icon pauses and resumes too. **Force Default Layout** selects a layout immediately, sets the global fallback, and updates the current context and its app fallback. **Clear Cache** removes learned contexts and the tray-selected default; it retains a default explicitly specified in config. Clear/default actions use the same debounced persistence as manual layout changes.
 
 **Always Use … In** pins the current layout to *This Tab or Window*, *This Site* (macOS browsers), or *This App*. A pin beats every learned layout: the tab pin first, then the site, then the app. Clicking a checked pin removes it. Manual changes in a pinned context are still learned, so removing the pin restores learned behaviour. **Forget Learned Layout** removes the learned layout for one of those scopes without touching pins. Pins survive **Clear Cache**; **Remove All Pins** clears them. Pins on Ghostty tabs last only for the session, like the tabs' learned layouts.
 
@@ -76,14 +76,14 @@ To place Insomemo beside the macOS input-source icon, hold **Command** and drag 
 Update checks run when you ask or, if you turn them on, automatically. Automatic checks are off by default; the choice is saved in `state.json`.
 
 - **macOS app:** updates use [Sparkle](https://sparkle-project.org). A new version opens a window with its release notes and a button to download it; Insomemo then installs it and relaunches. Turn on automatic checks, choose how often (daily, weekly, or monthly), see when it last checked, and check right away with **Check Now…** in **Settings → Updates**. Updates are verified against the project's signing key before they are installed.
-- **Linux:** the tray menu has **Check for Updates…** and **Automatically Check for Updates**, which checks once a day. A macOS build run with `cargo`, which has no Sparkle, uses the same check from **Settings → Updates**. A newer version appears in the menu with a link to the releases page, and a manual check reports its result in a desktop notification or alert. These checks do not install anything.
+- **Linux:** the tray menu has **Check for Updates…** and **Automatically Check for Updates**, which checks once a day. A macOS build run with `cargo`, which has no Sparkle, uses the same check from **Settings → Updates**. A newer version appears in the menu with a link to the releases page, and a manual check reports its result in a desktop notification or alert; on a Linux session without a notification service, an "up to date" result shows in the menu for a few seconds instead. These checks do not install anything.
 
 ### Launch at login
 
 Choose **Launch at Login** in **Settings → General** on macOS or in the tray menu on Linux. It is off until you turn it on, and the operating system keeps the setting, so the checkmark always reflects what will happen at your next login.
 
 - **macOS 13 or newer:** the app registers itself as a login item, which appears in System Settings → General → Login Items. If macOS asks for approval, Settings says so and opens that page. Keep the app at a stable path, such as `/Applications`. On macOS 12, or when running the bare `insomemo` binary, the item is hidden; add the app in Login Items yourself.
-- **Linux:** the app writes an XDG autostart entry, `~/.config/autostart/insomemo.desktop`, that starts the binary at its current path, so install it somewhere stable such as `~/.local/bin` first. GNOME, KDE, Xfce, and other desktops that follow the XDG autostart specification run it; Sway and Hyprland do not by default, so start it from their config (`exec insomemo` or `exec-once = insomemo`) or use the provided [systemd user service](packaging/insomemo.service) instead. Use one method only; a second copy exits because the first holds the state lock.
+- **Linux:** the app writes an XDG autostart entry, `~/.config/autostart/insomemo.desktop`, that starts the binary at its current path, with the `--config` and `--state-dir` it was started with, so install it somewhere stable such as `~/.local/bin` first. GNOME, KDE, Xfce, and other desktops that follow the XDG autostart specification run it; Sway and Hyprland do not by default, so start it from their config (`exec insomemo` or `exec-once = insomemo`) or use the provided [systemd user service](packaging/insomemo.service) instead. Use one method only; a second copy exits with status 75 because the first holds the state lock, and the systemd units do not restart it.
 
 ## How memory works
 
@@ -97,7 +97,7 @@ Choose **Launch at Login** in **Settings → General** on macOS or in the tray m
 
 ## Configuration
 
-No configuration file is required. Defaults include Ghostty, iTerm2, Terminal, Slack, Discord, Viber, Chrome, Firefox, Safari, and several Linux terminals. Matching is exact and case-sensitive against bundle IDs, WM_CLASS, or app_id. The tray shows a short app name, so look up the exact identifier with `osascript -e 'id of app "Safari"'` on macOS, `xprop WM_CLASS` (the second value) on X11, `swaymsg -t get_tree` (`app_id`) on Sway, or `hyprctl activewindow` (`class`) on Hyprland.
+No configuration file is required. Defaults include Ghostty, iTerm2, Terminal, Slack, Discord, Viber, Chrome, Firefox, and Safari, and on Linux Alacritty, kitty, foot, GNOME Terminal, Konsole, Xfce Terminal, Tilix, Terminology, Chromium, and Brave, each by its X11 class and Wayland app id. Matching is exact and case-sensitive against bundle IDs, WM_CLASS, or app_id. The tray shows a short app name, so look up the exact identifier with `osascript -e 'id of app "Safari"'` on macOS, `xprop WM_CLASS` (the second value) on X11, `swaymsg -t get_tree` (`app_id`) on Sway, or `hyprctl activewindow` (`class`) on Hyprland.
 
 ```sh
 mkdir -p ~/.config/insomemo
@@ -106,7 +106,7 @@ mkdir -p ~/.config/insomemo
 ./target/release/insomemo --check
 ```
 
-See [config/example.json](config/example.json). Restart after editing configuration. Unknown fields and malformed JSON are errors.
+See [config/example.json](config/example.json). Restart after editing configuration. Unknown fields and malformed JSON are errors. A `title_tracking_apps` in your file replaces the default list instead of adding to it, so a file made with `--print-default-config` by an older version keeps its old list until you add the new entries.
 
 | Field | Meaning |
 | --- | --- |
@@ -126,7 +126,7 @@ What Insomemo reads, in memory only:
 - **macOS:** the frontmost app's bundle ID, its focused window's title, Ghostty's window identity, and, for web pages, the page address (through Accessibility). Only the host, such as `docs.google.com`, is used, and only as a hash. It asks for Accessibility, not Input Monitoring, so macOS does not let it read keystrokes.
 - **Linux:** the active window's class and title (X11 properties or Sway/Hyprland IPC).
 
-What it stores: `state.json` (see [How memory works](#how-memory-works)) and your optional `config.json`, in a directory only you can open. Besides those, it writes only its own tray icons on Linux (`$XDG_RUNTIME_DIR/insomemo/icons`); if you turn on **Launch at Login**, a login item on macOS or `~/.config/autostart/insomemo.desktop` on Linux; and, on macOS only if you turn on the debug log in **Settings → General**, `~/Library/Logs/Insomemo/` (see [Troubleshooting](#troubleshooting)), whose codes use a random secret kept in Insomemo's preferences. **Report a Problem…** only opens a prefilled GitHub issue in your browser; Insomemo sends nothing itself. Update checks connect to GitHub only when requested or when automatic checks are enabled: the macOS app reads the update feed from `github.com` and downloads updates from there, and the Linux tray asks `api.github.com` for the release list. They send the standard HTTPS request and no saved layouts, titles, or state; Sparkle's optional system profile is not enabled.
+What it stores: `state.json` (see [How memory works](#how-memory-works)) and your optional `config.json`, in a directory only you can open. Besides those, it writes only its own tray icons on Linux (`$XDG_RUNTIME_DIR/insomemo/icons`); if you turn on **Launch at Login**, a login item on macOS or `~/.config/autostart/insomemo.desktop` on Linux; and, on macOS only if you turn on the debug log in **Settings → General**, `~/Library/Logs/Insomemo/` (see [Troubleshooting](#troubleshooting)), whose codes use a random secret kept in Insomemo's preferences. **Report a Problem…** only opens a prefilled GitHub issue in your browser; Insomemo sends nothing itself. Update checks connect to GitHub only when requested or when automatic checks are enabled: the macOS app reads the update feed from `github.com` and downloads updates from there, and the Linux tray asks `api.github.com` for the latest stable release. They send the standard HTTPS request and no saved layouts, titles, or state; Sparkle's optional system profile is not enabled.
 
 Ways to check:
 
@@ -162,7 +162,7 @@ rm -rf "$(getconf DARWIN_USER_CACHE_DIR)com.apple.iconservices"
 
 **macOS: switching misbehaves now and then, and you want to report it.** In **Settings → General**, turn on **Record switching events** under **Debug Log**, then use Insomemo until the problem happens again. Logging starts at once, without a restart.
 
-The log, `~/Library/Logs/Insomemo/insomemo.log`, lists each focused app and window, layout change, and layout Insomemo selected, with timestamps. Window titles and web sites appear only as short codes, made with a secret that stays on your Mac, so someone reading the log cannot check it for a site or title they guess; **Clear Log** also starts new codes. App identifiers, such as `com.apple.Safari`, and times do appear, and each time includes your UTC offset. The log is readable only by your user account. **Show Log** reveals it in Finder, and **Clear Log** deletes it, the previous log, and their folder. It starts over past 1 MB, keeping the previous log as `insomemo.log.1`. A log from version 0.3.3 or earlier, `~/Library/Logs/Insomemo.log`, moves into this folder when Insomemo starts. Turn the setting off when you are done.
+The log, `~/Library/Logs/Insomemo/insomemo.log`, lists each focused app and window, layout change, and layout Insomemo selected, and any web page lookup that takes longer than 0.1 s, with timestamps. Window titles and web sites appear only as short codes, made with a secret that stays on your Mac, so someone reading the log cannot check it for a site or title they guess; **Clear Log** also starts new codes. App identifiers, such as `com.apple.Safari` (for an app without one, only the name of its executable), and times do appear, and each time includes your UTC offset. The log is readable only by your user account. **Show Log** reveals it in Finder, and **Clear Log** deletes it, the previous log, and their folder. It starts over past 1 MB, keeping the previous log as `insomemo.log.1`. A log from version 0.3.3 or earlier, `~/Library/Logs/Insomemo.log`, moves into this folder when Insomemo starts. Turn the setting off when you are done.
 
 ## Building from source
 

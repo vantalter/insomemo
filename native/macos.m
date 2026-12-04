@@ -90,7 +90,8 @@ static void updateDebugLog(void) {
     BOOL enabled = [NSUserDefaults.standardUserDefaults boolForKey:DebugLogKey];
     if (!enabled && debugFile) {
         debugLog("log off");
-        fclose(debugFile);
+        if (debugFile)
+            fclose(debugFile);
         debugFile = NULL;
     }
     if (!enabled || debugFile)
@@ -102,8 +103,11 @@ static void updateDebugLog(void) {
                                                   error:NULL];
     NSDictionary *attributes = [NSFileManager.defaultManager attributesOfItemAtPath:path
                                                                               error:NULL];
-    if ((long long)attributes.fileSize > DebugLogLimit)
-        rename(path.fileSystemRepresentation, debugLogBackupPath().fileSystemRepresentation);
+    if ((long long)attributes.fileSize > DebugLogLimit &&
+        rename(path.fileSystemRepresentation, debugLogBackupPath().fileSystemRepresentation) != 0) {
+        NSLog(@"Insomemo: cannot rotate debug log; logging stopped");
+        return;
+    }
     // Readable only by the user, also when an older version created it.
     int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd >= 0) {
@@ -141,6 +145,16 @@ static void clearDebugLog(void) {
     // A new log gets new codes, unrelated to those in logs already shared.
     [NSUserDefaults.standardUserDefaults removeObjectForKey:DebugSaltKey];
     updateDebugLog();
+}
+/* An application as the log names it. A bundle identifier shows as it is. An app
+ * without one is identified by its executable's path, whose directories can
+ * carry a user, project, or session name, so only the file name is logged; the
+ * engine keeps the full path. */
+static const char *debugApp(NSString *identifier) {
+    if (![identifier hasPrefix:@"/"])
+        return identifier.UTF8String;
+    // Like debugHash, a string for the one log line that uses it.
+    return [@".../" stringByAppendingString:identifier.lastPathComponent].UTF8String;
 }
 /* A short stand-in for a title or site, the same throughout one log; "-" when
  * there is none. */
@@ -218,10 +232,13 @@ static NSString *pageHost(id value) {
 // about 50 elements from the window.
 static NSString *webAreaHost(AXUIElementRef window) {
     NSMutableArray *queue = [NSMutableArray arrayWithObject:(__bridge id)window];
-    for (NSUInteger visited = 0; queue.count && visited < 300; visited++) {
+    CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 0.5;
+    NSUInteger visited = 0;
+    for (; queue.count && visited < 300 && CFAbsoluteTimeGetCurrent() < deadline; visited++) {
         id element = queue.firstObject;
         [queue removeObjectAtIndex:0];
         AXUIElementRef ax = (__bridge AXUIElementRef)element;
+        AXUIElementSetMessagingTimeout(ax, 0.2);
         CFTypeRef role = NULL;
         BOOL webArea = AXUIElementCopyAttributeValue(ax, kAXRoleAttribute, &role) ==
                            kAXErrorSuccess &&
@@ -240,6 +257,10 @@ static NSString *webAreaHost(AXUIElementRef window) {
             children)
             [queue addObjectsFromArray:CFBridgingRelease(children)];
     }
+    // A limit ended the walk before the elements ran out, so this page has no
+    // site and its context falls back to the title alone.
+    if (queue.count)
+        debugLog("site lookup stopped early after %lu elements", (unsigned long)visited);
     return nil;
 }
 
@@ -333,9 +354,6 @@ static NSArray *layoutList(void) {
 @property NSImage *badgeImage;
 @property NSTimer *badgeTimer;
 @property BOOL trusted;
-// Last site read from observedWindow and the title it was read under.
-@property NSString *siteTitle;
-@property NSString *siteHost;
 // Whether the current window was already given time to report its title.
 @property BOOL waitedForTitle;
 // The app of the context last sent to Rust; empty while there is none.
@@ -352,6 +370,9 @@ static CFAbsoluteTime selectedAt;
 static const CFTimeInterval SelectionSettleTime = 0.15;
 /* How long a window may take to report its title; most need under 0.3 s. */
 static const CFTimeInterval TitleWaitTime = 0.3;
+/* A site lookup runs on the main thread, so one slower than this is noted in the
+ * debug log. */
+static const CFTimeInterval SlowSiteLookup = 0.1;
 /* macOS's own password and Touch ID dialog, lock screen, and screen saver. They
  * are not places the user types in their own layout: macOS switches to a Latin
  * layout for a password and back afterwards, so while one is in front there is
@@ -927,7 +948,6 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
         CFRelease(self.observedWindow);
         self.observedWindow = NULL;
     }
-    self.siteTitle = nil;
     if (self.observedApp) {
         CFRelease(self.observedApp);
         self.observedApp = NULL;
@@ -1001,6 +1021,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
             windowError = AXUIElementCopyAttributeValue(
                 self.observedApp, kAXFocusedWindowAttribute, (CFTypeRef *)&window);
         if (windowError == kAXErrorSuccess && window) {
+            AXUIElementSetMessagingTimeout(window, 0.2);
             if (!self.observedWindow || !CFEqual(window, self.observedWindow)) {
                 if (self.observedWindow) {
                     if (self.observer)
@@ -1009,7 +1030,6 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
                     CFRelease(self.observedWindow);
                 }
                 self.observedWindow = window;
-                self.siteTitle = nil;
                 if (self.observer)
                     AXObserverAddNotification(self.observer, window, kAXTitleChangedNotification,
                                               (__bridge void *)self);
@@ -1027,14 +1047,14 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
             if (ghostty)
                 windowID = [NSString stringWithFormat:@"%d:%lu", self.activeApp.processIdentifier,
                                                        (unsigned long)CFHash(self.observedWindow)];
-            else if ([title isEqualToString:self.siteTitle])
-                // Navigation changes the title, so focus moving within the
-                // same page keeps its site; Safari's lookup walks the AX tree.
-                site = self.siteHost;
             else {
+                // Different sites can report the same title; read the current URL.
+                CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
                 site = windowSite(self.observedWindow, safari);
-                self.siteTitle = title;
-                self.siteHost = site;
+                CFTimeInterval took = CFAbsoluteTimeGetCurrent() - started;
+                if (took >= SlowSiteLookup)
+                    debugLog("site lookup in %s took %d ms", debugApp(identifier),
+                             (int)(took * 1000));
             }
         }
     }
@@ -1043,7 +1063,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     // window still untitled after that is taken as it is.
     if (self.observedApp && !title.length && !windowID.length && !self.waitedForTitle) {
         self.waitedForTitle = YES;
-        debugLog("context %s untitled, waiting", identifier.UTF8String);
+        debugLog("context %s untitled, waiting", debugApp(identifier));
         // Changes made meanwhile in another app's window are not credited to
         // the app that was in front before.
         if (![identifier isEqualToString:self.contextApp])
@@ -1059,7 +1079,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
                                                   windowID.length ? @"" : title, site];
     if (debugFile && ![logged isEqualToString:loggedContext]) {
         loggedContext = logged;
-        debugLog("context %s window=%s title=%s site=%s", identifier.UTF8String,
+        debugLog("context %s window=%s title=%s site=%s", debugApp(identifier),
                  windowID.length ? windowID.UTF8String : "-", debugHash(title), debugHash(site));
     }
     self.contextApp = identifier;
@@ -1072,7 +1092,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
         return;
     self.contextApp = @"";
     loggedContext = nil;
-    debugLog("context none, %s in front", identifier.UTF8String);
+    debugLog("context none, %s in front", debugApp(identifier));
     switcher_context("", "", "", "");
 }
 - (void)layoutChanged:(NSNotification *)notification {
@@ -1106,10 +1126,12 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     emit(@"pause", @"", @"");
 }
 - (void)pin:(NSMenuItem *)sender {
-    emit(@"pin", sender.representedObject, @"");
+    NSArray *action = sender.representedObject;
+    emit(@"pin", action[0], action[1]);
 }
 - (void)forget:(NSMenuItem *)sender {
-    emit(@"forget", sender.representedObject, @"");
+    NSArray *action = sender.representedObject;
+    emit(@"forget", action[0], action[1]);
 }
 - (void)checkUpdates:(id)sender {
     if (self.updaterController)
@@ -1240,13 +1262,13 @@ static void updateScopeMenus(NSString *json) {
                                                               action:@selector(pin:)
                                                        keyEquivalent:@""];
         pin.target = delegate;
-        pin.representedObject = scope[@"id"];
+        pin.representedObject = @[ scope[@"id"], menu[@"context_token"] ?: @"" ];
         pin.state = [scope[@"pinned"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
         NSMenuItem *forget = [delegate.forgetItem.submenu addItemWithTitle:scope[@"label"]
                                                                     action:@selector(forget:)
                                                              keyEquivalent:@""];
         forget.target = delegate;
-        forget.representedObject = scope[@"id"];
+        forget.representedObject = @[ scope[@"id"], menu[@"context_token"] ?: @"" ];
         forget.enabled = [scope[@"learned"] boolValue];
     }
     delegate.pinItem.enabled = scopes.count > 0;
@@ -1261,7 +1283,10 @@ static void updateScopeMenus(NSString *json) {
     delegate.updateResultItem.title = updateLabel;
     delegate.updateResultItem.hidden = !updateLabel.length;
     delegate.updateResultItem.enabled = [menu[@"update_available"] boolValue];
-    [delegate.settings refresh:menu];
+    if (delegate.settings.window.isVisible)
+        [delegate.settings refresh:menu];
+    else
+        delegate.settings.menu = menu;
 }
 
 void native_update(const char *context, int paused, const char *error, const char *layouts_json,

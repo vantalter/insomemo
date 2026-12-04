@@ -87,6 +87,43 @@ fn read_state(dir: &Path) -> serde_json::Value {
 }
 
 #[test]
+#[ignore = "needs an X server"]
+fn list_layouts_handles_invalid_config_without_claiming_to_check_it() {
+    let binary = env!("CARGO_BIN_EXE_insomemo");
+    let dir = std::env::temp_dir().join(format!("insomemo-cli-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config = dir.join("config.json");
+    std::fs::write(&config, "broken").unwrap();
+    let output = command(binary)
+        .arg("--state-dir")
+        .arg(&dir)
+        .arg("--list-layouts")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .unwrap()
+            .is_array()
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("default keyboard"));
+    let explicit = command(binary)
+        .arg("--config")
+        .arg(&config)
+        .arg("--list-layouts")
+        .output()
+        .unwrap();
+    assert!(!explicit.status.success());
+    let mixed = command(binary)
+        .args(["--check", "--list-layouts"])
+        .output()
+        .unwrap();
+    assert!(!mixed.status.success());
+    assert!(String::from_utf8_lossy(&mixed.stderr).contains("cannot be used together"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 #[ignore = "needs an X server and a session bus"]
 fn tray_pause_default_debounce_clear_and_shutdown() {
     let binary = env!("CARGO_BIN_EXE_insomemo");
@@ -98,14 +135,27 @@ fn tray_pause_default_debounce_clear_and_shutdown() {
     );
     let dir = std::env::temp_dir().join(format!("insomemo-linux-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
+    // Launch at Login writes under XDG_CONFIG_HOME, kept away from the real one.
+    let config_home = dir.join("xdg-config");
     let mut daemon = Daemon(
         command(binary)
+            .env("XDG_CONFIG_HOME", &config_home)
             .arg("--state-dir")
             .arg(&dir)
             .spawn()
             .unwrap(),
     );
     let owner = find_tray(&mut daemon);
+
+    // A second copy finds the state directory taken, and says so with a status
+    // of its own, which the systemd units do not restart.
+    let second = command(binary)
+        .arg("--state-dir")
+        .arg(&dir)
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert_eq!(second.code(), Some(75), "a second copy exits with {second}");
 
     let menu = || {
         call(
@@ -161,9 +211,56 @@ fn tray_pause_default_debounce_clear_and_shutdown() {
         assert!(icons.join(format!("{name}.svg")).exists(), "{name}");
     }
 
+    // Launch at Login starts Insomemo with the options this run was given, so a
+    // login finds the same state directory.
+    let autostart = config_home.join("autostart").join("insomemo.desktop");
+    click("11");
+    let entry = std::fs::read_to_string(&autostart).expect("Launch at Login wrote no entry");
+    assert!(
+        entry.contains(&format!("\"--state-dir\" \"{}\"", dir.display())),
+        "the entry lost --state-dir: {entry}"
+    );
+    click("11");
+    assert!(
+        !autostart.exists(),
+        "turning Launch at Login off removes the entry"
+    );
+
+    // A middle-click on the icon pauses and resumes, as the README says.
+    let middle_click = || {
+        call(
+            &owner,
+            "/StatusNotifierItem",
+            "org.kde.StatusNotifierItem.SecondaryActivate",
+            &["0", "0"],
+        )
+        .unwrap()
+    };
+    middle_click();
+    assert!(menu().contains("Resume Auto-Switching"));
+    middle_click();
+    assert!(menu().contains("Pause Auto-Switching"));
+
     click("2");
     assert!(menu().contains("Resume Auto-Switching"));
-    click("100");
+    let layout_menu = call(
+        &owner,
+        "/MenuBar",
+        "com.canonical.dbusmenu.GetLayout",
+        &["3", "-1", "[]"],
+    )
+    .unwrap();
+    let first_id = layout_menu
+        .split('<')
+        .find_map(|part| {
+            part.strip_prefix('(')?
+                .split(',')
+                .next()?
+                .parse::<u32>()
+                .ok()
+        })
+        .expect("layout submenu must contain an action");
+    click(&first_id.to_string());
     let state_path = dir.join("state.json");
     let clicked = Instant::now();
     assert!(

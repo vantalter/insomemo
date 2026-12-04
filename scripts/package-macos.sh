@@ -30,7 +30,9 @@ notarize() {
 if [ "$identity" != "-" ]; then
     # Notarize the app itself and staple its ticket, so a copy taken out of the
     # disk image or zip still opens offline.
-    submission=$(mktemp -d)/Insomemo.zip
+    submission_dir=$(mktemp -d)
+    trap 'rm -rf "$submission_dir"' EXIT
+    submission="$submission_dir/Insomemo.zip"
     ditto -c -k --keepParent "$app" "$submission"
     notarize "$submission"
     xcrun stapler staple "$app"
