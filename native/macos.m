@@ -146,6 +146,16 @@ static void clearDebugLog(void) {
     [NSUserDefaults.standardUserDefaults removeObjectForKey:DebugSaltKey];
     updateDebugLog();
 }
+/* An application as the log names it. A bundle identifier shows as it is. An app
+ * without one is identified by its executable's path, whose directories can
+ * carry a user, project, or session name, so only the file name is logged; the
+ * engine keeps the full path. */
+static const char *debugApp(NSString *identifier) {
+    if (![identifier hasPrefix:@"/"])
+        return identifier.UTF8String;
+    // Like debugHash, a string for the one log line that uses it.
+    return [@".../" stringByAppendingString:identifier.lastPathComponent].UTF8String;
+}
 /* A short stand-in for a title or site, the same throughout one log; "-" when
  * there is none. */
 static const char *debugHash(NSString *text) {
@@ -1043,7 +1053,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
                 site = windowSite(self.observedWindow, safari);
                 CFTimeInterval took = CFAbsoluteTimeGetCurrent() - started;
                 if (took >= SlowSiteLookup)
-                    debugLog("site lookup in %s took %d ms", identifier.UTF8String,
+                    debugLog("site lookup in %s took %d ms", debugApp(identifier),
                              (int)(took * 1000));
             }
         }
@@ -1053,7 +1063,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     // window still untitled after that is taken as it is.
     if (self.observedApp && !title.length && !windowID.length && !self.waitedForTitle) {
         self.waitedForTitle = YES;
-        debugLog("context %s untitled, waiting", identifier.UTF8String);
+        debugLog("context %s untitled, waiting", debugApp(identifier));
         // Changes made meanwhile in another app's window are not credited to
         // the app that was in front before.
         if (![identifier isEqualToString:self.contextApp])
@@ -1069,7 +1079,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
                                                   windowID.length ? @"" : title, site];
     if (debugFile && ![logged isEqualToString:loggedContext]) {
         loggedContext = logged;
-        debugLog("context %s window=%s title=%s site=%s", identifier.UTF8String,
+        debugLog("context %s window=%s title=%s site=%s", debugApp(identifier),
                  windowID.length ? windowID.UTF8String : "-", debugHash(title), debugHash(site));
     }
     self.contextApp = identifier;
@@ -1082,7 +1092,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
         return;
     self.contextApp = @"";
     loggedContext = nil;
-    debugLog("context none, %s in front", identifier.UTF8String);
+    debugLog("context none, %s in front", debugApp(identifier));
     switcher_context("", "", "", "");
 }
 - (void)layoutChanged:(NSNotification *)notification {
