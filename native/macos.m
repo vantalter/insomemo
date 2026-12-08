@@ -436,26 +436,66 @@ static NSGridView *form(NSArray *rows) {
 static NSImage *symbol(NSString *name, NSString *description) {
     return [NSImage imageWithSystemSymbolName:name accessibilityDescription:description];
 }
-static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content) {
+/* Space around a tab's content: above and below, and at least at each side. */
+static const CGFloat PaneMargin = 20, PaneSideMargin = 30;
+
+/* One Settings tab, `width` wide. Its content is held at the top only, so the
+ * view does not force the window's height: SettingsTabs animates the window to
+ * the content's height, and a taller tab is revealed as the window grows. The
+ * content is the view's only subview. */
+static NSTabViewItem *pane(NSString *title, NSImage *image, NSView *content, CGFloat width) {
     NSViewController *controller = [[NSViewController alloc] init];
     controller.title = title;
     NSView *view = [[NSView alloc] init];
     content.translatesAutoresizingMaskIntoConstraints = NO;
     [view addSubview:content];
+    NSLayoutConstraint *bottom =
+        [content.bottomAnchor constraintLessThanOrEqualToAnchor:view.bottomAnchor
+                                                       constant:-PaneMargin];
+    // Below the window's own size, so it gives way while the window animates.
+    bottom.priority = NSLayoutPriorityWindowSizeStayPut - 1;
     [NSLayoutConstraint activateConstraints:@[
-        [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:20],
-        [content.bottomAnchor constraintEqualToAnchor:view.bottomAnchor constant:-20],
-        [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor constant:30],
+        [content.topAnchor constraintEqualToAnchor:view.topAnchor constant:PaneMargin],
+        bottom,
+        [content.leadingAnchor constraintGreaterThanOrEqualToAnchor:view.leadingAnchor
+                                                           constant:PaneSideMargin],
         [content.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
-        [view.widthAnchor constraintEqualToConstant:500],
+        [view.widthAnchor constraintEqualToConstant:width],
     ]];
     controller.view = view;
-    [view layoutSubtreeIfNeeded];
-    controller.preferredContentSize = view.fittingSize;
     NSTabViewItem *item = [NSTabViewItem tabViewItemWithViewController:controller];
     item.image = image;
     return item;
 }
+
+/* Settings tabs share one width; moving between them animates the window's
+ * height, keeping its top edge in place, as in System Settings. */
+@interface SettingsTabs : NSTabViewController
+- (void)fitWindowAnimated:(BOOL)animated;
+@end
+@implementation SettingsTabs
+- (void)tabView:(NSTabView *)tabView didSelectTabViewItem:(NSTabViewItem *)item {
+    [super tabView:tabView didSelectTabViewItem:item];
+    [self fitWindowAnimated:YES];
+}
+/* Sizes the window to the selected tab's content, which can change while it
+ * shows, as when a note appears in General. */
+- (void)fitWindowAnimated:(BOOL)animated {
+    NSWindow *window = self.view.window;
+    NSView *content = self.tabView.selectedTabViewItem.viewController.view.subviews.firstObject;
+    if (!window || !content)
+        return;
+    [content layoutSubtreeIfNeeded];
+    CGFloat height = ceil(content.fittingSize.height) + 2 * PaneMargin;
+    CGFloat change = height - window.contentView.frame.size.height;
+    if (fabs(change) < 1)
+        return;
+    NSRect frame = window.frame;
+    frame.origin.y -= change;
+    frame.size.height += change;
+    [window setFrame:frame display:YES animate:animated && window.isVisible];
+}
+@end
 
 /* The Settings window: General, Updates, and Support tabs in a toolbar. */
 @interface Settings : NSObject <NSWindowDelegate>
@@ -631,16 +671,20 @@ static BOOL documentInputSources(void) {
     return stack;
 }
 - (void)build {
-    NSTabViewController *tabs = [[NSTabViewController alloc] init];
+    SettingsTabs *tabs = [[SettingsTabs alloc] init];
     tabs.tabStyle = NSTabViewControllerTabStyleToolbar;
-    [tabs addTabViewItem:pane(@"General", symbol(@"gearshape", @"General"), [self general])];
+    // Every tab takes the General tab's width, its widest.
+    NSView *general = [self general];
+    CGFloat width = ceil(general.fittingSize.width) + 2 * PaneSideMargin;
+    [tabs addTabViewItem:pane(@"General", symbol(@"gearshape", @"General"), general, width)];
     [tabs addTabViewItem:pane(@"Updates", symbol(@"arrow.triangle.2.circlepath", @"Updates"),
-                              [self updates])];
-    [tabs addTabViewItem:pane(@"Support", symbol(@"heart", @"Support"), [self support])];
+                              [self updates], width)];
+    [tabs addTabViewItem:pane(@"Support", symbol(@"heart", @"Support"), [self support], width)];
     self.window = [NSWindow windowWithContentViewController:tabs];
     self.window.styleMask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable;
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
+    [tabs fitWindowAnimated:NO];
     [self.window center];
 }
 - (void)show {
@@ -720,6 +764,8 @@ static BOOL documentInputSources(void) {
                                                   timeStyle:NSDateFormatterMediumStyle]
                  : @"Never";
     }
+    // Notes and rows shown or hidden above can change the tab's height.
+    [(SettingsTabs *)self.window.contentViewController fitWindowAnimated:YES];
 }
 - (void)toggleLogin:(id)sender {
     emit(@"login-toggle", @"", @"");
