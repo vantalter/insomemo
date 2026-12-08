@@ -579,6 +579,28 @@ fn out(text: &str) -> Result<(), String> {
     }
 }
 
+/// Whether `app` is in `title_tracking_apps`: only then do its titles and
+/// sites define contexts, so the native side skips reading a site for other
+/// apps. Answers yes when it cannot tell, which only costs that lookup.
+///
+/// # Safety
+/// `app` is a non-null, NUL-terminated string valid for this call on the main thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn switcher_tracks(app: *const c_char) -> c_int {
+    let app = unsafe { CStr::from_ptr(app) }.to_string_lossy();
+    APP.with(|slot| match slot.try_borrow() {
+        Ok(slot) => slot.as_ref().is_none_or(|app_state| {
+            app_state
+                .engine
+                .config
+                .title_tracking_apps
+                .iter()
+                .any(|a| *a == app)
+        }) as c_int,
+        Err(_) => 1,
+    })
+}
+
 fn run() -> Result<(), String> {
     let config_root = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -837,6 +859,45 @@ mod tests {
             label(&updates::Status::Checking, "stale"),
             "Checking for updates…"
         );
+    }
+
+    #[test]
+    fn site_lookups_are_asked_for_only_for_tracked_apps() {
+        let ask = |app: &str| unsafe { switcher_tracks(cstring(app).as_ptr()) };
+        // Before the app state exists, the lookup is not skipped.
+        APP.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(ask("com.apple.mail"), 1);
+        let dir = std::env::temp_dir().join(format!("insomemo-tracks-{}", std::process::id()));
+        let config = Config {
+            title_tracking_apps: vec!["com.google.Chrome".into()],
+            ..Config::default()
+        };
+        APP.with(|slot| {
+            *slot.borrow_mut() = Some(App {
+                engine: Engine::new(config, engine::State::default()),
+                store: Store::open(&dir).unwrap(),
+                layouts: Vec::new(),
+                error: String::new(),
+                warning: String::new(),
+                save_failed: false,
+                save_error: None,
+                fatal_error: None,
+                login: login::Status::Unsupported,
+                startup_args: Vec::new(),
+                update_status: updates::Status::Idle,
+                update_notice: String::new(),
+                manual_update_check: false,
+            })
+        });
+        assert_eq!(ask("com.google.Chrome"), 1);
+        assert_eq!(ask("com.apple.mail"), 0);
+        // While Rust is busy, the answer is the safe one.
+        APP.with(|slot| {
+            let _busy = slot.borrow_mut();
+            assert_eq!(ask("com.apple.mail"), 1);
+        });
+        APP.with(|slot| *slot.borrow_mut() = None);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

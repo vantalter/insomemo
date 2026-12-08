@@ -1047,8 +1047,11 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
             if (ghostty)
                 windowID = [NSString stringWithFormat:@"%d:%lu", self.activeApp.processIdentifier,
                                                        (unsigned long)CFHash(self.observedWindow)];
-            else {
+            else if (switcher_tracks(identifier.UTF8String)) {
                 // Different sites can report the same title; read the current URL.
+                // Only for tracked apps: the engine ignores the site of any
+                // other, and an app that is slow to answer Accessibility, as
+                // Mail is, would hold up the main thread for nothing.
                 CFAbsoluteTime started = CFAbsoluteTimeGetCurrent();
                 site = windowSite(self.observedWindow, safari);
                 CFTimeInterval took = CFAbsoluteTimeGetCurrent() - started;

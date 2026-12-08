@@ -6,6 +6,9 @@
 void switcher_event(const char *kind, const char *first, const char *second);
 void switcher_context(const char *app, const char *title, const char *window_id,
                       const char *site);
+/* Nonzero when app's window titles and sites define contexts (title_tracking_apps),
+ * so reading them is worth it. */
+int switcher_tracks(const char *app);
 int native_run(int event_fd);
 int native_set_layout(const char *id);
 char *native_layouts(void);
