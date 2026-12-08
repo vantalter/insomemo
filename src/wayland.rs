@@ -199,17 +199,7 @@ impl Backend {
             Protocol::Sway => "identifier",
             Protocol::Hyprland => "name",
         };
-        let selected = if let Some(name) = &self.keyboard {
-            keyboards.iter().find(|v| v[key].as_str() == Some(name))
-        } else {
-            keyboards
-                .iter()
-                .find(|v| v["main"] == true)
-                .or_else(|| keyboards.first())
-        };
-        selected
-            .map(|v| (*v).clone())
-            .ok_or_else(|| "No matching keyboard; check the keyboard config field".into())
+        select_keyboard(&keyboards, key, self.keyboard.as_deref())
     }
 
     fn keyboard_layouts(&self, keyboard: &Value) -> Result<Vec<Layout>, String> {
@@ -305,7 +295,8 @@ impl Backend {
         let mut chunk = [0; 8192];
         loop {
             match self.stream.read(&mut chunk) {
-                Ok(0) => return Err("Compositor event connection closed".into()),
+                // The compositor went away, as at logout: the session is over.
+                Ok(0) => return Ok(vec![ended("The compositor closed its connection")]),
                 Ok(n) => self.buffer.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -336,7 +327,7 @@ impl Backend {
                             changes.push(true);
                             layouts |= data["change"] != "xkb_layout";
                         }
-                        6 => return Err("Sway is shutting down".into()),
+                        6 => return Ok(vec![ended("Sway is shutting down")]),
                         _ => (),
                     }
                     self.buffer.drain(..14 + size);
@@ -407,6 +398,34 @@ impl Backend {
             events.push(("refresh-layout".into(), String::new(), String::new()));
         }
         Ok(events)
+    }
+}
+
+/// The end of the session: Insomemo stops, and it is not a failure.
+fn ended(reason: &str) -> Event {
+    ("ended".into(), reason.into(), String::new())
+}
+
+/// The keyboard to track: the one named in the configuration, or else the
+/// compositor's main keyboard or its first.
+fn select_keyboard(
+    keyboards: &[&Value],
+    key: &str,
+    configured: Option<&str>,
+) -> Result<Value, String> {
+    let selected = match configured {
+        Some(name) => keyboards.iter().find(|v| v[key].as_str() == Some(name)),
+        None => keyboards
+            .iter()
+            .find(|v| v["main"] == true)
+            .or_else(|| keyboards.first()),
+    };
+    match (selected, configured) {
+        (Some(keyboard), _) => Ok((*keyboard).clone()),
+        (None, Some(name)) => Err(format!(
+            "No keyboard named {name:?}; check the keyboard config field"
+        )),
+        (None, None) => Err("No keyboard found".into()),
     }
 }
 
@@ -504,6 +523,60 @@ mod tests {
             }
         }
         engine.settle();
+    }
+
+    #[test]
+    fn keyboard_errors_say_whether_one_was_configured() {
+        let main = json!({"name": "kbd", "main": true});
+        let other = json!({"name": "other"});
+        let both = [&other, &main];
+        assert_eq!(select_keyboard(&both, "name", None).unwrap(), main);
+        assert_eq!(
+            select_keyboard(&both, "name", Some("other")).unwrap(),
+            other
+        );
+        assert_eq!(
+            select_keyboard(&[], "name", None).unwrap_err(),
+            "No keyboard found"
+        );
+        let missing = select_keyboard(&both, "name", Some("usb")).unwrap_err();
+        assert!(
+            missing.contains("\"usb\"") && missing.contains("keyboard config"),
+            "{missing}"
+        );
+    }
+
+    fn sway_backend() -> (Backend, std::os::unix::net::UnixStream) {
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let backend = Backend {
+            protocol: Protocol::Sway,
+            commands: std::path::PathBuf::from("/nonexistent"),
+            stream: ours,
+            buffer: vec![],
+            keyboard: None,
+        };
+        (backend, theirs)
+    }
+
+    #[test]
+    fn a_closed_compositor_connection_ends_the_session_instead_of_failing() {
+        let (mut backend, theirs) = sway_backend();
+        drop(theirs);
+        let events = backend.events().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "ended");
+    }
+
+    #[test]
+    fn sways_shutdown_event_ends_the_session() {
+        let (mut backend, mut theirs) = sway_backend();
+        // Event 6 with the event bit set, as Sway sends it.
+        theirs
+            .write_all(&packet(0x8000_0006, &json!({"change": "exit"})))
+            .unwrap();
+        let events = backend.events().unwrap();
+        assert_eq!(events, vec![ended("Sway is shutting down")]);
     }
 
     fn packet(kind: u32, payload: &Value) -> Vec<u8> {
