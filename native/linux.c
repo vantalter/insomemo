@@ -42,6 +42,7 @@ static gboolean cinnamon_session;
 static char *cinnamon_theme;    /* Cinnamon's theme name; NULL outside Cinnamon */
 static guint32 color_scheme;    /* portal preference: 0 none, 1 dark, 2 light */
 static gboolean quit_requested;
+static gboolean x_gone; /* the X server closed the connection; no more Xlib calls */
 
 static void emit(const char *kind, const char *first, const char *second) {
     switcher_event(kind, first ? first : "", second ? second : "");
@@ -98,10 +99,12 @@ static int x_error(Display *d, XErrorEvent *e) {
 }
 static int x_io_error(Display *d) {
     (void)d;
-    fprintf(stderr, "insomemo: X11 connection lost\n");
-    // Xlib exits the process when this handler returns; flush learned layouts first.
-    emit("quit", "", "");
-    return 0;
+    // Xlib exits with status 1 when this handler returns. Losing the X server
+    // ends the session, as at logout, so save what was learned and exit 0.
+    x_gone = TRUE;
+    if (!quit_requested)
+        emit("ended", "The X server closed its connection", "");
+    exit(0);
 }
 static int ensure_display(void) {
     if (display)
@@ -291,8 +294,14 @@ static void read_context(void) {
 static gboolean x_events(gint fd, GIOCondition condition, gpointer user_data) {
     (void)fd;
     (void)user_data;
-    if (condition & (G_IO_HUP | G_IO_ERR)) {
-        emit("fatal", "X11 connection closed", "");
+    if (condition & G_IO_ERR) {
+        emit("fatal", "X11 connection failed", "");
+        return G_SOURCE_REMOVE;
+    }
+    if (condition & G_IO_HUP) {
+        /* The X server is gone, as at logout: the session is over. */
+        x_gone = TRUE;
+        emit("ended", "The X server closed its connection", "");
         return G_SOURCE_REMOVE;
     }
     while (XPending(display)) {
@@ -1099,8 +1108,13 @@ static gboolean terminate(gpointer data) {
 static gboolean wayland_ready(gint fd, GIOCondition condition, gpointer data) {
     (void)fd;
     (void)data;
-    if (condition & (G_IO_HUP | G_IO_ERR)) {
-        emit("fatal", "Compositor connection closed", "");
+    if (condition & G_IO_ERR) {
+        emit("fatal", "Compositor connection failed", "");
+        return G_SOURCE_REMOVE;
+    }
+    if (condition & G_IO_HUP) {
+        /* The compositor is gone, as at logout: the session is over. */
+        emit("ended", "The compositor closed its connection", "");
         return G_SOURCE_REMOVE;
     }
     emit("io", "", "");
@@ -1173,7 +1187,7 @@ int native_run(int event_fd) {
         g_main_loop_run(loop);
     if (bus)
         g_dbus_connection_flush_sync(bus, NULL, NULL);
-    if (display) {
+    if (display && !x_gone) {
         XCloseDisplay(display);
         display = NULL;
     }

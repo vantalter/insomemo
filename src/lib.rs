@@ -343,13 +343,21 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
         return;
     }
 
+    if kind == "ended" {
+        // The compositor or X server is gone, as at logout. Stopping then is
+        // not a failure, so the exit status stays 0.
+        eprintln!("insomemo: {first}; stopping");
+        event("quit", "", "");
+        return;
+    }
     if kind == "fatal" {
+        // launch() prints the error once, as the reason for the exit.
         APP.with(|slot| {
             if let Some(app) = slot.borrow_mut().as_mut() {
                 app.fatal_error = Some(first.to_owned());
+                app.error = first.to_owned();
             }
         });
-        event("error", first, "");
         event("quit", "", "");
         return;
     }
@@ -491,7 +499,11 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 None
             }
             "error" => {
-                eprintln!("insomemo: {first}");
+                // A condition that persists, such as a missing keyboard, is
+                // reported by several queries; print it once.
+                if app.error != first {
+                    eprintln!("insomemo: {first}");
+                }
                 app.error = first.into();
                 None
             }
