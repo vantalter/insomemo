@@ -7,6 +7,10 @@ pub const CAPACITY: usize = 200;
 /// A layout replaced sooner than this was passed through, as when cycling
 /// through input sources, rather than chosen.
 pub const SETTLE_TIME: Duration = Duration::from_secs(1);
+/// Staying this long in a new context without changing its layout accepts it.
+const ACCEPT_TIME: Duration = Duration::from_secs(10);
+/// How many of an app's latest new contexts decide its fallback.
+const RECENT: usize = 5;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
@@ -28,6 +32,10 @@ pub struct State {
     pub pins: BTreeMap<String, String>,
     #[serde(default)]
     pub auto_check_updates: bool,
+    /// Per app, the layouts its latest new contexts ended up with, oldest
+    /// first; the most common one is the app's fallback. See `leave`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub recent: BTreeMap<String, Vec<String>>,
 }
 
 impl Default for State {
@@ -38,6 +46,7 @@ impl Default for State {
             default_layout: None,
             pins: BTreeMap::new(),
             auto_check_updates: false,
+            recent: BTreeMap::new(),
         }
     }
 }
@@ -86,6 +95,13 @@ struct Choice {
     at: Instant,
 }
 
+/// A visit to a context that nothing was known about but its app's fallback.
+struct NewContext {
+    app: String,
+    since: Instant,
+    chose: bool,
+}
+
 pub struct Engine {
     pub config: Config,
     pub state: State,
@@ -96,6 +112,8 @@ pub struct Engine {
     pending: Option<String>,
     /// The latest manual change, learned once it settles; see `settle`.
     unsettled: Option<Choice>,
+    /// Set while the active context is new; see `leave`.
+    new_context: Option<NewContext>,
     /// `observe_focus` saw the context change, and its layout is not applied yet.
     #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
     restore_due: bool,
@@ -132,12 +150,20 @@ impl Engine {
             dirty: excess > 0,
             pending: None,
             unsettled: None,
+            new_context: None,
             restore_due: false,
             windows: BTreeMap::new(),
             window_pins: BTreeMap::new(),
             clock,
         };
         engine.prune();
+        let State {
+            entries, recent, ..
+        } = &mut engine.state;
+        recent.retain(|app, _| entries.contains_key(app));
+        for layouts in recent.values_mut() {
+            layouts.drain(..layouts.len().saturating_sub(RECENT));
+        }
         engine
     }
 
@@ -160,6 +186,7 @@ impl Engine {
     ) -> Option<String> {
         if app.is_empty() {
             self.settle();
+            self.leave(Instant::now());
             self.active = None;
             self.pending = None;
             return None;
@@ -215,6 +242,7 @@ impl Engine {
         }
         // Moving on keeps the last choice made in the previous context.
         self.settle();
+        self.leave(Instant::now());
         self.pending = None;
         let session_pin = if session {
             self.window_pins.get(&key)
@@ -248,6 +276,17 @@ impl Engine {
         } else {
             None
         };
+        let known = exact.is_some()
+            || site_key
+                .as_ref()
+                .is_some_and(|key| self.state.entries.contains_key(key));
+        if key != app && !known && !self.paused {
+            self.new_context = Some(NewContext {
+                app: app.to_owned(),
+                since: Instant::now(),
+                chose: false,
+            });
+        }
         let desired = exact
             .or_else(|| {
                 let entry = self.state.entries.get_mut(site_key.as_ref()?)?;
@@ -307,6 +346,9 @@ impl Engine {
         let Some(context) = self.active.clone() else {
             return false;
         };
+        if let Some(new) = &mut self.new_context {
+            new.chose = true;
+        }
         if let Some(previous) = self.unsettled.take()
             && now.duration_since(previous.at) >= SETTLE_TIME
         {
@@ -328,12 +370,47 @@ impl Engine {
         }
     }
 
+    /// Ends the visit to a new context. The layout it ends with counts towards
+    /// the app's fallback if the user chose one there, or stayed long enough to
+    /// accept the one it started with. The most common layout of the latest few
+    /// becomes the fallback, so new contexts follow the user's habit; a tie
+    /// keeps the fallback there is.
+    fn leave(&mut self, now: Instant) {
+        let Some(new) = self.new_context.take() else {
+            return;
+        };
+        let accepted = new.chose || now.duration_since(new.since) >= ACCEPT_TIME;
+        // Without a fallback there is nothing to accept: a choice makes one.
+        let Some(current) = self.state.entries.get(&new.app) else {
+            return;
+        };
+        if !accepted || self.paused || self.current_layout.is_empty() {
+            return;
+        }
+        let current = current.layout.clone();
+        let recent = self.state.recent.entry(new.app.clone()).or_default();
+        recent.push(self.current_layout.clone());
+        recent.drain(..recent.len().saturating_sub(RECENT));
+        self.dirty = true;
+        let count = |layout: &str| recent.iter().filter(|l| *l == layout).count();
+        let mut best = current.as_str();
+        for layout in recent.iter() {
+            if count(layout) > count(best) {
+                best = layout;
+            }
+        }
+        if best != current {
+            let best = best.to_owned();
+            self.remember(new.app, &best, false);
+        }
+    }
+
     fn learn(&mut self, choice: Choice) {
         let Choice {
             context, layout, ..
         } = choice;
-        // The first manual choice establishes an app fallback. Later choices in
-        // a title-tracked context do not overwrite that fallback for other tabs.
+        // The first manual choice establishes an app fallback at once; `leave`
+        // then keeps it to what the app's new contexts end up with.
         if !self.state.entries.contains_key(&context.app) {
             self.remember(context.app, &layout, false);
         }
@@ -362,12 +439,17 @@ impl Engine {
 
     fn prune(&mut self) {
         if evict_least_recent(&mut self.state.entries) {
+            let State {
+                entries, recent, ..
+            } = &mut self.state;
+            recent.retain(|app, _| entries.contains_key(app));
             self.dirty = true;
         }
     }
 
     pub fn toggle_pause(&mut self) -> Option<String> {
         self.settle();
+        self.new_context = None;
         self.paused = !self.paused;
         self.pending = None;
         if !self.paused {
@@ -420,6 +502,11 @@ impl Engine {
         self.state.default_layout = Some(layout.into());
         // Explicit override for the current context and its application's default.
         if let Some(context) = self.active.clone() {
+            // Counts for as many contexts as it takes for a lone one not to undo it.
+            self.state
+                .recent
+                .insert(context.app.clone(), vec![layout.into(); RECENT / 2 + 1]);
+            self.new_context = None;
             self.remember(context.app, layout, false);
             if let Some(site_key) = context.site_key {
                 self.remember(site_key, layout, false);
@@ -497,6 +584,9 @@ impl Engine {
             self.windows.remove(&key);
             return false;
         }
+        if scope == Scope::App {
+            self.state.recent.remove(&key);
+        }
         let removed = self.state.entries.remove(&key).is_some();
         self.dirty |= removed;
         removed
@@ -510,6 +600,8 @@ impl Engine {
 
     pub fn clear(&mut self) {
         self.state.entries.clear();
+        self.state.recent.clear();
+        self.new_context = None;
         self.windows.clear();
         self.state.default_layout = None;
         self.pending = None;
@@ -639,11 +731,81 @@ mod tests {
         e.focus("terminal", "one");
         e.layout_changed_at("ua", start);
         e.layout_changed_at("de", start + SETTLE_TIME);
-        // The app fallback keeps the first choice, which was held.
         assert_eq!(e.state.entries["terminal"].layout, "ua");
-        assert_eq!(e.focus("terminal", "two"), Some("ua".into()));
-        e.selected("ua", true);
-        assert_eq!(e.focus("terminal", "one"), Some("de".into()));
+        // The tab ends on de, so that is what new tabs start with.
+        assert_eq!(e.focus("terminal", "two"), None);
+        assert_eq!(e.state.entries["terminal"].layout, "de");
+    }
+
+    /// Opens a new tab, optionally choosing a layout there, and returns what it
+    /// started with.
+    fn new_tab(e: &mut Engine, title: &str, choose: Option<&str>) -> String {
+        if let Some(layout) = e.focus("terminal", title) {
+            e.selected(&layout, true);
+        }
+        let started = e.current_layout.clone();
+        if let Some(layout) = choose {
+            e.layout_changed(layout);
+        }
+        started
+    }
+
+    /// As if the user had stayed in the current context for `time`.
+    fn stay(e: &mut Engine, time: Duration) {
+        e.new_context.as_mut().unwrap().since -= time;
+    }
+
+    #[test]
+    fn the_fallback_follows_what_new_tabs_end_up_with() {
+        let mut e = engine();
+        // A fallback saved by an older version, which never changed again.
+        let old = Entry {
+            layout: "ua".into(),
+            used: 1,
+        };
+        e.state.entries.insert("terminal".into(), old);
+        assert_eq!(new_tab(&mut e, "1", Some("en")), "ua");
+        assert_eq!(new_tab(&mut e, "2", None), "en");
+        stay(&mut e, ACCEPT_TIME);
+        // One tab that differs does not change it, nor does a tie.
+        assert_eq!(new_tab(&mut e, "3", Some("ua")), "en");
+        assert_eq!(new_tab(&mut e, "4", None), "en");
+        assert_eq!(new_tab(&mut e, "5", Some("ua")), "en");
+        assert_eq!(new_tab(&mut e, "6", None), "en");
+        assert_eq!(e.state.recent["terminal"], ["en", "en", "ua", "ua"]);
+        // A habit does.
+        assert_eq!(new_tab(&mut e, "7", Some("ua")), "en");
+        assert_eq!(new_tab(&mut e, "8", None), "ua");
+        assert_eq!(e.state.recent["terminal"].len(), RECENT);
+    }
+
+    #[test]
+    fn passing_through_or_revisiting_a_tab_does_not_count_towards_the_fallback() {
+        let mut e = engine();
+        new_tab(&mut e, "1", Some("en2"));
+        new_tab(&mut e, "2", None); // left at once
+        new_tab(&mut e, "1", Some("ua")); // known, so no longer new
+        new_tab(&mut e, "3", None);
+        assert_eq!(e.state.recent["terminal"], ["en2"]);
+        assert_eq!(e.state.entries["terminal"].layout, "en2");
+        // An app with no memory does not get one from being looked at.
+        e.focus("other", "");
+        e.focus("terminal", "3");
+        assert!(!e.state.entries.contains_key("other"));
+    }
+
+    #[test]
+    fn a_forced_default_is_not_undone_by_one_tab_and_forget_clears_the_habit() {
+        let mut e = engine();
+        new_tab(&mut e, "1", None);
+        e.force_default("de");
+        e.selected("de", true);
+        new_tab(&mut e, "2", Some("ua"));
+        assert_eq!(new_tab(&mut e, "3", None), "de");
+        assert!(e.forget(Scope::App));
+        assert!(e.state.recent.is_empty());
+        e.clear();
+        assert!(e.state.recent.is_empty());
     }
 
     #[test]
