@@ -1385,8 +1385,12 @@ void native_update(const char *context, int paused, const char *error, const cha
     if (!delegate.status)
         return;
     delegate.status.button.appearsDisabled = paused;
-    delegate.status.button.toolTip =
-        [NSString stringWithFormat:@"Insomemo%@ — %@", paused ? @" (Paused)" : @"", @(context)];
+    // Set only when it changes, and without the context, which the menu shows:
+    // a tip replaced on every focus change can appear away from the icon, with
+    // a window's title in it.
+    NSString *tip = paused ? @"Insomemo (Paused)" : @"Insomemo";
+    if (![delegate.status.button.toolTip isEqualToString:tip])
+        delegate.status.button.toolTip = tip;
     delegate.contextItem.title = [@"Active Context: " stringByAppendingString:@(context)];
     delegate.pauseItem.title = paused ? @"Resume Auto-Switching" : @"Pause Auto-Switching";
     delegate.errorItem.title = @(error);
