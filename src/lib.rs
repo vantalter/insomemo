@@ -449,6 +449,11 @@ fn event_with_context(kind: &str, first: &str, second: &str, window_id: &str, si
                 save = engine.layout_changed(first);
                 None
             }
+            "layout-forced" => {
+                // The system's doing, not a choice: followed, not learned.
+                engine.selected(first, true);
+                None
+            }
             "pause" => engine.toggle_pause(),
             "default" => {
                 if app.layouts.iter().any(|l| l.id == first) {
