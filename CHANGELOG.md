@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.8](https://github.com/vantalter/insomemo/compare/v0.3.7...v0.3.8) (2026-12-26)
+
+
+### Bug Fixes
+
+* start new tabs in your usual layout and hold on to switches macOS undoes ([#28](https://github.com/vantalter/insomemo/issues/28)) ([8cba4e7](https://github.com/vantalter/insomemo/commit/8cba4e78345987a0cde04e95de684efeff0be342))
+
 ## [0.3.7](https://github.com/vantalter/insomemo/compare/v0.3.6...v0.3.7) (2026-12-08)
 
 
