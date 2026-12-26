@@ -205,6 +205,13 @@ static NSString *sourceID(TISInputSourceRef source) {
                ? (__bridge NSString *)TISGetInputSourceProperty(source, kTISPropertyInputSourceID)
                : @"";
 }
+static NSString *currentLayout(void) {
+    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
+    NSString *layout = sourceID(source);
+    if (source)
+        CFRelease(source);
+    return layout;
+}
 
 static NSString *shortcode(TISInputSourceRef source) {
     NSArray *languages =
@@ -367,6 +374,10 @@ static Switcher *delegate;
  * the previous layout from the user's own changes. */
 static NSString *selectedLayout;
 static CFAbsoluteTime selectedAt;
+/* The layout that selection replaced, and whether macOS already put it back
+ * once and the selection was repeated; see checkSelection. */
+static NSString *replacedLayout;
+static BOOL selectionRepeated;
 static const CFTimeInterval SelectionSettleTime = 0.15;
 /* How long a window may take to report its title; most need under 0.3 s. */
 static const CFTimeInterval TitleWaitTime = 0.3;
@@ -1145,10 +1156,7 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
     switcher_context("", "", "", "");
 }
 - (void)layoutChanged:(NSNotification *)notification {
-    TISInputSourceRef source = TISCopyCurrentKeyboardInputSource();
-    NSString *layout = sourceID(source);
-    if (source)
-        CFRelease(source);
+    NSString *layout = currentLayout();
     // Just after Insomemo selects a layout, macOS can still report the one
     // before it for a few milliseconds. That is not the user's choice, so it
     // is checked again once the selection has settled.
@@ -1157,12 +1165,39 @@ static void axCallback(AXObserverRef observer, AXUIElementRef element, CFStringR
         debugLog("layout %s ignored, %s was just selected", layout.UTF8String,
                  selectedLayout.UTF8String);
         [NSObject cancelPreviousPerformRequestsWithTarget:self
-                                                 selector:@selector(layoutChanged:)
+                                                 selector:@selector(checkSelection)
                                                    object:nil];
-        [self performSelector:@selector(layoutChanged:) withObject:nil afterDelay:settled];
+        [self performSelector:@selector(checkSelection) withObject:nil afterDelay:settled];
         return;
     }
     emit(@"layout", layout, @"");
+}
+/* Runs once a selection that macOS contradicted should have settled. When an
+ * app is activated, macOS sometimes puts the layout before Insomemo's selection
+ * back within milliseconds. That is no choice of the user's, so the selection
+ * is repeated, once, and the other layout is never learned. A password field or
+ * prompt is left alone: macOS forces a layout there on purpose. */
+- (void)checkSelection {
+    NSString *layout = currentLayout();
+    if ([layout isEqualToString:selectedLayout] || ![layout isEqualToString:replacedLayout]) {
+        emit(@"layout", layout, @"");
+        return;
+    }
+    if (!selectionRepeated && self.contextApp.length && !IsSecureEventInputEnabled()) {
+        debugLog("layout %s came back, repeating the selection", layout.UTF8String);
+        // native_set_layout replaces these variables, so hold on to both.
+        NSString *selected = selectedLayout, *replaced = replacedLayout;
+        if (native_set_layout(selected.UTF8String)) {
+            replacedLayout = replaced;
+            selectionRepeated = YES;
+            [self performSelector:@selector(checkSelection)
+                       withObject:nil
+                       afterDelay:SelectionSettleTime];
+            return;
+        }
+    }
+    debugLog("layout %s came back, not learned", layout.UTF8String);
+    emit(@"layout-forced", layout, @"");
 }
 - (void)layoutsChanged:(NSNotification *)notification {
     emit(@"layouts", @"", @"");
@@ -1273,6 +1308,7 @@ int native_run(int event_fd) {
 
 int native_set_layout(const char *id) {
     @autoreleasepool {
+        NSString *replaced = currentLayout();
         NSDictionary *filter = @{(__bridge NSString *)kTISPropertyInputSourceID : @(id)};
         CFArrayRef sources = TISCreateInputSourceList((__bridge CFDictionaryRef)filter, false);
         int success =
@@ -1283,6 +1319,12 @@ int native_set_layout(const char *id) {
         if (success) {
             selectedLayout = @(id);
             selectedAt = CFAbsoluteTimeGetCurrent();
+            replacedLayout = replaced;
+            selectionRepeated = NO;
+            // A check still waiting was for the selection before this one.
+            [NSObject cancelPreviousPerformRequestsWithTarget:delegate
+                                                     selector:@selector(checkSelection)
+                                                       object:nil];
         }
         debugLog("select %s %s", id, success ? "ok" : "failed");
         return success;
